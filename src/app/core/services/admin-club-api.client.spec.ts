@@ -94,15 +94,17 @@ describe('AdminClubApiClient', () => {
   let http: HttpTestingController;
   let getAccessToken: ReturnType<typeof vi.fn>;
   let getToken: ReturnType<typeof vi.fn>;
+  let adminSession: ReturnType<typeof vi.fn>;
 
   function configure(baseUrl = 'https://api.example.test/') {
     getAccessToken = vi.fn().mockResolvedValue('access-token');
     getToken = vi.fn().mockResolvedValue('id-token');
+    adminSession = vi.fn();
     TestBed.configureTestingModule({
       providers: [
         provideHttpClient(),
         provideHttpClientTesting(),
-        { provide: AuthService, useValue: { getAccessToken, getToken } },
+        { provide: AuthService, useValue: { getAccessToken, getToken, adminSession } },
         { provide: CLUB_API_CONFIG, useValue: { baseUrl } }
       ]
     });
@@ -428,14 +430,14 @@ describe('AdminClubApiClient', () => {
     await expect(promise).rejects.toMatchObject({ kind: 'server' });
   });
 
-  it('gets a promotion with an encoded path and accepts the exact DTO', async () => {
+  it('encodes path input and rejects a detail response for a different promotion', async () => {
     const client = configure();
     const promise = firstValueFrom(client.getPromotion('id/a +?'));
     await Promise.resolve();
     const request = http.expectOne('https://api.example.test/admin/club/promotions/id%2Fa%20%2B%3F');
     expect(request.request.method).toBe('GET');
     request.flush({ promotion });
-    await expect(promise).resolves.toEqual({ promotion });
+    await expect(promise).rejects.toMatchObject({ kind: 'server' });
   });
 
   it.each([false, true])('creates a promotion and accepts replayed=%s', async (replayed) => {
@@ -455,11 +457,11 @@ describe('AdminClubApiClient', () => {
     await expect(promise).resolves.toEqual({ promotion, replayed });
   });
 
-  it('sends PATCH with only supplied optional fields and an encoded ID', async () => {
+  it('sends PATCH with only supplied optional fields and an exact promotion ID', async () => {
     const client = configure();
-    const promise = firstValueFrom(client.updatePromotion('id/a', { expectedUpdatedAtISO: promotion.updatedAtISO, title: 'Actualizada', description: undefined, status: undefined }));
+    const promise = firstValueFrom(client.updatePromotion(promotion.promotionId, { expectedUpdatedAtISO: promotion.updatedAtISO, title: 'Actualizada', description: undefined, status: undefined }));
     await Promise.resolve();
-    const request = http.expectOne('https://api.example.test/admin/club/promotions/id%2Fa');
+    const request = http.expectOne(`https://api.example.test/admin/club/promotions/${promotion.promotionId}`);
     expect(request.request.method).toBe('PATCH');
     expect(request.request.body).toEqual({ expectedUpdatedAtISO: promotion.updatedAtISO, title: 'Actualizada' });
     expect(Object.keys(request.request.body)).toEqual(['expectedUpdatedAtISO', 'title']);
@@ -483,13 +485,27 @@ describe('AdminClubApiClient', () => {
 
   it('sends DELETE with the exact JSON body and validates its response', async () => {
     const client = configure();
-    const promise = firstValueFrom(client.deletePromotion('id/a', { expectedUpdatedAtISO: promotion.updatedAtISO }));
+    const promise = firstValueFrom(client.deletePromotion(promotion.promotionId, { expectedUpdatedAtISO: promotion.updatedAtISO }));
     await Promise.resolve();
-    const request = http.expectOne('https://api.example.test/admin/club/promotions/id%2Fa');
+    const request = http.expectOne(`https://api.example.test/admin/club/promotions/${promotion.promotionId}`);
     expect(request.request.method).toBe('DELETE');
     expect(request.request.body).toEqual({ expectedUpdatedAtISO: promotion.updatedAtISO });
     request.flush({ deleted: true, promotionId: promotion.promotionId });
     await expect(promise).resolves.toEqual({ deleted: true, promotionId: promotion.promotionId });
+  });
+
+  it('never dispatches a request when token lookup changes the administrator session', async () => {
+    const client = configure();
+    const owner = {};
+    adminSession.mockReturnValue(owner);
+    getAccessToken.mockImplementationOnce(async () => {
+      adminSession.mockReturnValue({});
+      return 'another-administrator-token';
+    });
+    await expect(firstValueFrom(client.deletePromotion(promotion.promotionId, {
+      expectedUpdatedAtISO: promotion.updatedAtISO,
+    }, owner))).rejects.toMatchObject({ kind: 'authentication' });
+    http.expectNone(`https://api.example.test/admin/club/promotions/${promotion.promotionId}`);
   });
 
   it('rejects an invalid DELETE response', async () => {

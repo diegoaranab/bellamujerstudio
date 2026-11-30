@@ -1,127 +1,331 @@
-import { Component, DestroyRef, ElementRef, inject, signal, ViewChild } from '@angular/core';
-import { FormControl, FormGroup, ReactiveFormsModule, ValidatorFn, Validators } from '@angular/forms';
-import { CLUB_PROMOTION_ADMIN_CAPABILITIES } from './club-promotion-admin.config';
+import { DOCUMENT } from '@angular/common';
+import { Component, DestroyRef, ElementRef, effect, inject, signal, ViewChild } from '@angular/core';
+import { ReactiveFormsModule } from '@angular/forms';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { AdminClubApiClient, AdminClubApiError, AdminClubPromotion, AdminClubPromotionCreateRequest } from '../../core/services/admin-club-api.client';
+import { Subscription } from 'rxjs';
+import {
+  AdminClubApiClient,
+  AdminClubApiError,
+  AdminClubPromotion,
+  AdminClubPromotionCreateRequest,
+} from '../../core/services/admin-club-api.client';
+import { CLUB_PROMOTION_ADMIN_CAPABILITIES } from './club-promotion-admin.config';
+import { ClubPromotionMutations, PromotionTargetMutation } from './club-promotion-mutations.service';
+import {
+  changedPromotionFields,
+  createPromotionForm,
+  editorValues,
+  formatPromotionSchedule,
+  promotionLocalMinute,
+  rebasePromotionDraft,
+} from './club-promotion-editor';
 
-const scheduleFormatter = new Intl.DateTimeFormat('es-MX', {
-  timeZone: 'America/Mexico_City', day: 'numeric', month: 'short', year: 'numeric',
-  hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
-});
-
-export function formatPromotionSchedule(utcISO: string): string {
-  return scheduleFormatter.format(new Date(utcISO));
-}
+type Confirmation = {
+  operation: PromotionTargetMutation;
+  heading: string;
+  action: string;
+  effects: string[];
+  retry: boolean;
+};
 
 @Component({
   selector: 'app-club-promotions',
   imports: [ReactiveFormsModule],
   templateUrl: './club-promotions.component.html',
-  styleUrl: './club-promotions.component.scss'
+  styleUrl: './club-promotions.component.scss',
 })
 export class ClubPromotionsComponent {
   private readonly api = inject(AdminClubApiClient);
   private readonly destroyRef = inject(DestroyRef);
-  @ViewChild('validationSummary') private validationSummary?: ElementRef<HTMLElement>;
-  protected readonly mutationsEnabled = inject(CLUB_PROMOTION_ADMIN_CAPABILITIES).mutationsEnabled;
-  protected readonly editorOpen = signal(false);
-  protected readonly creating = signal(false);
-  protected readonly pending = signal<{ request: AdminClubPromotionCreateRequest; idempotencyKey: string; uncertain: boolean } | null>(null);
-  protected readonly createError = signal('');
-  protected readonly success = signal('');
-  protected readonly submitted = signal(false);
-  private readonly textValidator = (max: number, description = false): ValidatorFn => control => {
-    const value = control.value as string;
-    return value && value.trim() === value && Array.from(value).length <= max &&
-      !(description ? /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/ : /[\u0000-\u001f\u007f-\u009f]/).test(value) ? null : { invalidText: true };
-  };
-  private readonly minute = Validators.pattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
-  protected readonly form = new FormGroup({
-    title: new FormControl('', { nonNullable: true, validators: [this.textValidator(100)] }),
-    description: new FormControl('', { nonNullable: true, validators: [this.textValidator(500, true)] }),
-    status: new FormControl('', { nonNullable: true, validators: [Validators.required, Validators.pattern(/^(active|inactive)$/)] }),
-    startsAtLocal: new FormControl('', { nonNullable: true, validators: [Validators.required, this.minute] }),
-    endsAtLocal: new FormControl('', { nonNullable: true, validators: [Validators.required, this.minute] })
-  }, { validators: group => group.get('startsAtLocal')?.valid && group.get('endsAtLocal')?.valid && group.value.startsAtLocal >= group.value.endsAtLocal ? { interval: true } : null });
+  private readonly document = inject(DOCUMENT);
   protected readonly configured = this.api.isConfigured;
+  protected readonly mutationsEnabled = inject(CLUB_PROMOTION_ADMIN_CAPABILITIES).mutationsEnabled;
+  protected readonly mutations = this.configured && this.mutationsEnabled ? inject(ClubPromotionMutations) : null;
+
+  @ViewChild('pageTitle') private pageTitle?: ElementRef<HTMLElement>;
+  @ViewChild('newPromotionButton') private newPromotionButton?: ElementRef<HTMLButtonElement>;
+  @ViewChild('titleInput') private titleInput?: ElementRef<HTMLInputElement>;
+  @ViewChild('validationSummary') private validationSummary?: ElementRef<HTMLElement>;
+  @ViewChild('recoveryHeading') private recoveryHeading?: ElementRef<HTMLElement>;
+  @ViewChild('confirmationDialog') private confirmationDialog?: ElementRef<HTMLDialogElement>;
+
+  protected readonly editor = signal<'create' | AdminClubPromotion | null>(null);
+  protected readonly confirmation = signal<Confirmation | null>(null);
+  protected readonly submitted = signal(false);
+  protected readonly feedback = signal('');
+  protected readonly form = createPromotionForm((start, end) => {
+    const baseline = this.editor();
+    return !!baseline && baseline !== 'create' &&
+      start === promotionLocalMinute(baseline.startsAtISO) && end === promotionLocalMinute(baseline.endsAtISO);
+  });
   protected readonly state = signal<'loading' | 'ready' | 'empty' | 'error'>('loading');
   protected readonly items = signal<AdminClubPromotion[]>([]);
   protected readonly errorMessage = signal('');
   protected readonly formatSchedule = formatPromotionSchedule;
+  private catalogRequest?: Subscription;
+  private editorTrigger?: HTMLElement;
+  private dialogTrigger?: HTMLElement;
 
   constructor() {
-    if (this.configured) this.load();
+    if (this.configured && !this.mutations?.outcome()) this.load();
+    if (!this.mutations) return;
+
+    const mutations = this.mutations;
+    let previousSession = mutations.session();
+    let previousRecoveryPhase = '';
+    let previousCurrent: AdminClubPromotion | null | undefined;
+    let previousOutcome = mutations.outcome();
+
+    this.restoreEditor();
+    if (previousOutcome) this.load();
+    effect(() => {
+      const session = mutations.session();
+      const operation = mutations.state();
+      const outcome = mutations.outcome();
+      if (session !== previousSession) {
+        previousSession = session;
+        this.closeConfirmation();
+        this.resetEditor();
+        this.feedback.set('');
+        this.load();
+      }
+
+      const phase = operation?.phase ?? '';
+      const current = operation?.phase === 'reconcile' ? operation.current : undefined;
+      if ((phase && phase !== previousRecoveryPhase) || (current !== undefined && current !== previousCurrent)) {
+        this.focusLater(() => this.recoveryHeading?.nativeElement);
+      }
+      if (current === null && previousCurrent !== null) this.load();
+      previousRecoveryPhase = phase;
+      previousCurrent = current;
+
+      if (outcome && outcome !== previousOutcome) {
+        if (outcome.kind !== 'error') {
+          this.resetEditor();
+          this.load();
+          this.focusLater(() => this.pageTitle?.nativeElement);
+        } else if (outcome.action === 'delete') {
+          this.focusLater(() => this.dialogTrigger);
+        }
+      }
+      previousOutcome = outcome;
+    });
   }
 
   protected load(): void {
-    if (!this.configured || (this.state() === 'loading' && this.inFlight)) return;
-    this.inFlight = true;
+    if (!this.configured) return;
+    this.catalogRequest?.unsubscribe();
     this.state.set('loading');
     this.items.set([]);
-    this.api.listPromotions().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+    const session = this.mutations?.session();
+    this.catalogRequest = this.api.listPromotions().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: ({ items }) => {
-        this.inFlight = false;
+        if (session !== this.mutations?.session()) return;
         this.items.set(items);
         this.state.set(items.length ? 'ready' : 'empty');
-        if (this.refreshQueued) { this.refreshQueued = false; this.load(); }
       },
       error: (error: unknown) => {
-        this.inFlight = false;
-        this.items.set([]);
-        this.errorMessage.set(error instanceof AdminClubApiError ? error.message : 'No fue posible cargar las promociones. Intenta de nuevo.');
+        if (session !== this.mutations?.session()) return;
+        const message = this.mutations?.outcome()?.kind === 'success' && !(error instanceof AdminClubApiError && error.kind === 'authentication')
+          ? 'No pudimos actualizar el catálogo. Reintenta la consulta.'
+          : error instanceof AdminClubApiError ? error.message : 'No fue posible cargar las promociones. Intenta de nuevo.';
+        this.errorMessage.set(message);
         this.state.set('error');
-        if (this.refreshQueued) { this.refreshQueued = false; this.load(); }
-      }
+      },
     });
   }
-  protected openEditor(): void {
-    if (!this.configured || !this.mutationsEnabled || this.creating() || this.pending()) return;
-    this.success.set(''); this.editorOpen.set(true);
+
+  protected openEditor(event: Event, promotion?: AdminClubPromotion): void {
+    if (!this.canMutate() || this.editor()) return;
+    this.editorTrigger = event.currentTarget as HTMLElement;
+    this.mutations?.clearOutcome();
+    this.feedback.set('');
+    this.editor.set(promotion ?? 'create');
+    this.form.reset(promotion ? editorValues(promotion) : undefined);
+    this.focusLater(() => this.titleInput?.nativeElement);
   }
+
   protected cancel(): void {
-    if (this.creating() || this.pending()) return;
+    if (this.mutations?.state()) return;
+    const creating = this.editor() === 'create';
     this.resetEditor();
+    this.mutations?.clearOutcome();
+    this.focusLater(() => creating ? this.newPromotionButton?.nativeElement : this.editorTrigger);
   }
-  private resetEditor(): void {
-    this.form.reset(); this.submitted.set(false); this.createError.set(''); this.editorOpen.set(false);
-  }
-  protected submit(): void {
-    if (!this.configured || !this.mutationsEnabled || !this.editorOpen() || this.creating() || this.pending()) return;
-    this.submitted.set(true);
-    this.form.markAllAsTouched();
-    if (this.form.invalid) {
-      setTimeout(() => this.validationSummary?.nativeElement.focus());
+
+  protected submit(event?: Event): void {
+    const editor = this.editor();
+    if (!this.canMutate() || !editor || this.confirmation()) return;
+    this.feedback.set('');
+    if (!this.validateDraft()) return;
+
+    const values = this.draft();
+    if (editor === 'create') {
+      this.mutations?.create(values);
       return;
     }
-    let key: string;
-    try { key = globalThis.crypto.randomUUID(); } catch { this.createError.set('No fue posible preparar la creación. Intenta de nuevo.'); return; }
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key)) {
-      this.createError.set('No fue posible preparar la creación. Intenta de nuevo.'); return;
+    const request = changedPromotionFields(editor, values);
+    if (Object.keys(request).length === 1) {
+      this.feedback.set('No hay cambios para guardar.');
+      return;
     }
-    const value = this.form.getRawValue();
-    const request: AdminClubPromotionCreateRequest = { ...value, status: value.status as 'active' | 'inactive' };
-    this.pending.set({ request: Object.freeze(request), idempotencyKey: key, uncertain: false });
-    this.sendAttempt();
+    const operation: PromotionTargetMutation = { kind: 'update', baseline: editor, request };
+    if (editor.status === 'active' || request.status === 'active') {
+      this.askConfirmation(operation, this.eventTrigger(event));
+    } else {
+      this.mutations?.update(editor, request);
+    }
   }
-  protected retryCreate(): void { if (this.pending() && !this.creating()) this.sendAttempt(); }
-  private sendAttempt(): void {
-    const attempt = this.pending();
-    if (!this.configured || !this.mutationsEnabled || !attempt || this.creating()) return;
-    this.creating.set(true); this.createError.set(''); this.form.disable();
-    this.api.createPromotion(attempt.request, attempt.idempotencyKey).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
-      next: () => {
-        this.creating.set(false); this.pending.set(null); this.form.enable(); this.resetEditor();
-        this.success.set('Promoción creada.'); if (this.inFlight) this.refreshQueued = true; else this.load();
-      },
-      error: (error: unknown) => {
-        this.creating.set(false);
-        const uncertainFailure = !(error instanceof AdminClubApiError) || error.kind === 'network' || error.kind === 'server';
-        if (uncertainFailure && !attempt.uncertain) this.pending.set({ ...attempt, uncertain: true });
-        this.createError.set(error instanceof AdminClubApiError ? error.message : 'No fue posible confirmar la creación. Reintenta para comprobarla.');
-        if (!uncertainFailure && !attempt.uncertain) { this.pending.set(null); this.form.enable(); }
-      }
+
+  protected askDelete(promotion: AdminClubPromotion, event: Event): void {
+    if (!this.canMutate() || this.editor()) return;
+    this.mutations?.clearOutcome();
+    this.feedback.set('');
+    this.askConfirmation({ kind: 'delete', baseline: promotion }, this.eventTrigger(event));
+  }
+
+  protected closeConfirmation(restoreFocus = false): void {
+    this.confirmation.set(null);
+    this.confirmationDialog?.nativeElement.close();
+    if (restoreFocus) this.focusLater(() => this.dialogTrigger);
+  }
+
+  protected cancelConfirmation(event: Event): void {
+    event.preventDefault();
+    this.closeConfirmation(true);
+  }
+
+  protected confirm(): void {
+    const confirmation = this.confirmation();
+    if (!confirmation || this.mutations?.blocked()) return;
+    this.closeConfirmation();
+    const { operation, retry } = confirmation;
+    if (retry) {
+      this.mutations?.retryConditional(operation.baseline);
+    } else if (operation.kind === 'delete') {
+      this.mutations?.delete(operation.baseline);
+    } else {
+      this.mutations?.update(operation.baseline, operation.request);
+    }
+  }
+
+  protected reconcile(event: Event): void {
+    const state = this.mutations?.state();
+    if (!state || state.phase !== 'reconcile' || state.checking || state.current === undefined) return;
+    const { current, operation } = state;
+    if (current && this.unchangedAfterUncertain(state)) {
+      this.askConfirmation({ ...operation, baseline: current }, this.eventTrigger(event), true);
+      return;
+    }
+
+    this.mutations?.acceptCurrent();
+    if (!current) {
+      this.resetEditor();
+      this.feedback.set('La promoción ya no existe en el catálogo.');
+      this.focusLater(() => this.pageTitle?.nativeElement);
+    } else if (operation.kind === 'delete') {
+      this.load();
+      this.askConfirmation({ kind: 'delete', baseline: current }, this.eventTrigger(event));
+    } else {
+      this.form.reset(rebasePromotionDraft(operation.baseline, current, this.draft()));
+      this.editor.set(current);
+      this.submitted.set(false);
+      this.load();
+      this.feedback.set('Se cargó la versión actual. Revisa tus cambios antes de guardar.');
+      this.focusLater(() => this.titleInput?.nativeElement);
+    }
+  }
+
+  protected unchangedAfterUncertain(state: {
+    reason: 'conflict' | 'uncertain';
+    current?: AdminClubPromotion | null;
+    operation: PromotionTargetMutation;
+  }): boolean {
+    return state.reason === 'uncertain' && state.current?.updatedAtISO === state.operation.baseline.updatedAtISO;
+  }
+
+  protected dismissRecovery(): void {
+    const state = this.mutations?.state();
+    if (!state || state.phase !== 'reconcile' || state.checking || state.current === undefined ||
+      this.unchangedAfterUncertain(state)) return;
+    this.mutations?.acceptCurrent();
+    this.resetEditor();
+    this.feedback.set(state.current ? 'Se actualizó el catálogo con la información del servidor.' : 'La promoción ya no existe en el catálogo.');
+    this.load();
+    this.focusLater(() => this.pageTitle?.nativeElement);
+  }
+
+  protected firstInvalidField(): void {
+    this.validationSummary?.nativeElement.closest('form')?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  }
+
+  private validateDraft(): boolean {
+    this.submitted.set(true);
+    this.form.markAllAsTouched();
+    this.form.updateValueAndValidity();
+    if (this.form.valid) return true;
+    this.focusLater(() => this.validationSummary?.nativeElement);
+    return false;
+  }
+
+  private draft(): AdminClubPromotionCreateRequest {
+    const values = this.form.getRawValue();
+    return { ...values, status: values.status as AdminClubPromotion['status'] };
+  }
+
+  private askConfirmation(operation: PromotionTargetMutation, trigger?: HTMLElement, retry = false): void {
+    const effects: string[] = [];
+    let action: string;
+    if (operation.kind === 'delete') {
+      action = 'Eliminar promoción';
+      effects.push('La eliminación es permanente e irreversible.');
+      if (operation.baseline.status === 'active') effects.push('Puede cambiar la promoción que ven las socias.');
+    } else {
+      const { request } = operation;
+      action = request.status === 'active' ? 'Activar promoción' :
+        request.status === 'inactive' ? 'Desactivar promoción' : 'Guardar cambios';
+      if (request.status === 'active') effects.push('La promoción podrá mostrarse a las socias durante su vigencia.');
+      if (request.status === 'inactive') effects.push('La promoción dejará de ser elegible para mostrarse a las socias.');
+      if (request.title !== undefined || request.description !== undefined) effects.push('Se actualizará el contenido de la promoción.');
+      if (request.startsAtLocal !== undefined) effects.push('Se actualizará el periodo de vigencia.');
+      if (operation.baseline.status === 'active') effects.push('Los cambios pueden afectar el contenido o la promoción que ven las socias.');
+    }
+    this.dialogTrigger = trigger;
+    this.confirmation.set({ operation, action, heading: retry ? 'Confirmar otro intento' : action, effects, retry });
+    this.confirmationDialog?.nativeElement.showModal();
+  }
+
+  private restoreEditor(): void {
+    const operation = this.mutations?.state()?.operation;
+    if (operation?.kind === 'create') {
+      this.editor.set('create');
+      this.form.reset(operation.request);
+    } else if (operation?.kind === 'update') {
+      this.editor.set(operation.baseline);
+      this.form.reset({ ...editorValues(operation.baseline), ...operation.request });
+    }
+  }
+
+  private resetEditor(): void {
+    this.form.reset();
+    this.editor.set(null);
+    this.submitted.set(false);
+  }
+
+  private canMutate(): boolean {
+    return !!this.mutations?.session() && !this.mutations.blocked() && !this.mutations.state();
+  }
+
+  private eventTrigger(event?: Event): HTMLElement | undefined {
+    return (event as SubmitEvent | undefined)?.submitter ??
+      (event?.currentTarget as HTMLElement | null) ?? (this.document.activeElement as HTMLElement | undefined);
+  }
+
+  private focusLater(target: () => HTMLElement | undefined): void {
+    setTimeout(() => {
+      if (this.destroyRef.destroyed) return;
+      const element = target();
+      (element?.isConnected ? element : this.pageTitle?.nativeElement)?.focus();
     });
   }
-  private refreshQueued = false;
-  private inFlight = false;
 }

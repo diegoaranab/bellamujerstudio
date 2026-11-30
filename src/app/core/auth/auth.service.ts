@@ -31,12 +31,17 @@ export class AuthService {
   private readonly currentUser = signal<OidcUser | null>(null);
   private readonly authStatus = signal<AuthStatus>('checking');
   private readonly authError = signal<string | null>(null);
+  private readonly sessionIdentity = signal<object | null>(null);
+  private sessionGeneration = 0;
+  private signingOut = false;
 
   private client: OidcClient | null = null;
   private clientPromise: Promise<OidcClient> | null = null;
   private initializePromise: Promise<void> | null = null;
 
   readonly mode = this.config.mode;
+  // Promotion requests bind to this in-memory identity across asynchronous token reads.
+  readonly adminSession = this.sessionIdentity.asReadonly();
   readonly status = this.authStatus.asReadonly();
   readonly errorMessage = this.authError.asReadonly();
   readonly isAuthenticated = computed(
@@ -73,6 +78,11 @@ export class AuthService {
   }
 
   async logout(): Promise<void> {
+    this.signingOut = true;
+    this.endSession();
+    this.authError.set(null);
+    this.authStatus.set(this.isCognitoMode ? 'unauthenticated' : 'local');
+
     const client = this.client;
     if (client) {
       try {
@@ -81,10 +91,6 @@ export class AuthService {
         // The in-memory state is still cleared even if browser storage is unavailable.
       }
     }
-
-    this.currentUser.set(null);
-    this.authError.set(null);
-    this.authStatus.set(this.isCognitoMode ? 'unauthenticated' : 'local');
 
     if (this.isCognitoMode && client) {
       try {
@@ -96,52 +102,55 @@ export class AuthService {
         );
       }
     }
+    this.signingOut = false;
   }
 
   async getToken(): Promise<string | null> {
-    await this.initialize();
+    const user = await this.readSessionUser();
+    return user?.access_token || user?.id_token || null;
+  }
 
-    if (!this.isCognitoMode || !this.client) {
+  async getAccessToken(): Promise<string | null> {
+    const user = await this.readSessionUser();
+    return user?.access_token || null;
+  }
+
+  private async readSessionUser(): Promise<OidcUser | null> {
+    const generation = this.sessionGeneration;
+    await this.initialize();
+    if (!this.isCognitoMode || !this.client || this.signingOut || generation !== this.sessionGeneration) {
       return null;
     }
 
     try {
       const user = await this.client.getUser();
+      if (this.signingOut || generation !== this.sessionGeneration) return null;
       if (!this.isValidUser(user)) {
         await this.clearInvalidUser();
         return null;
       }
 
-      this.currentUser.set(user);
+      this.setSessionUser(user);
       this.authStatus.set('authenticated');
-      return user.access_token || user.id_token || null;
+      return user;
     } catch {
-      await this.clearInvalidUser();
+      if (generation === this.sessionGeneration) await this.clearInvalidUser();
       return null;
     }
   }
 
-  async getAccessToken(): Promise<string | null> {
-    await this.initialize();
-
-    if (!this.isCognitoMode || !this.client) {
-      return null;
+  private setSessionUser(user: OidcUser): void {
+    const previous = this.currentUser();
+    if (!previous || previous.access_token !== user.access_token || previous.id_token !== user.id_token) {
+      this.sessionIdentity.set({});
     }
+    this.currentUser.set(user);
+  }
 
-    try {
-      const user = await this.client.getUser();
-      if (!this.isValidUser(user)) {
-        await this.clearInvalidUser();
-        return null;
-      }
-
-      this.currentUser.set(user);
-      this.authStatus.set('authenticated');
-      return user.access_token || null;
-    } catch {
-      await this.clearInvalidUser();
-      return null;
-    }
+  private endSession(): void {
+    this.sessionGeneration++;
+    this.sessionIdentity.set(null);
+    this.currentUser.set(null);
   }
 
   private async initializeInternal(): Promise<void> {
@@ -150,6 +159,7 @@ export class AuthService {
       return;
     }
 
+    const generation = this.sessionGeneration;
     let authorizationState: unknown;
     let hasAuthorizationResponse = false;
 
@@ -167,12 +177,13 @@ export class AuthService {
         ? await client.signinRedirectCallback(this.document.location.href)
         : await client.getUser();
 
+      if (generation !== this.sessionGeneration) return;
       if (!this.isValidUser(user)) {
         await this.clearInvalidUser();
         return;
       }
 
-      this.currentUser.set(user);
+      this.setSessionUser(user);
       this.authStatus.set('authenticated');
       this.authError.set(null);
 
@@ -180,6 +191,7 @@ export class AuthService {
         this.finishAuthorizationRedirect(user.state);
       }
     } catch {
+      if (generation !== this.sessionGeneration) return;
       await this.clearInvalidUser();
       if (hasAuthorizationResponse) {
         this.finishFailedAuthorizationRedirect(authorizationState);
@@ -228,7 +240,7 @@ export class AuthService {
   }
 
   private handleAccessTokenExpired(client: OidcClient): void {
-    this.currentUser.set(null);
+    this.endSession();
     this.authStatus.set('unauthenticated');
 
     void client.removeUser().catch(() => undefined);
@@ -256,6 +268,8 @@ export class AuthService {
   }
 
   private async clearInvalidUser(): Promise<void> {
+    this.endSession();
+    this.authStatus.set('unauthenticated');
     if (this.client) {
       try {
         await this.client.removeUser();
@@ -263,9 +277,6 @@ export class AuthService {
         // Invalid persisted state is treated as signed out even when cleanup fails.
       }
     }
-
-    this.currentUser.set(null);
-    this.authStatus.set('unauthenticated');
   }
 
   private finishAuthorizationRedirect(state: unknown): void {

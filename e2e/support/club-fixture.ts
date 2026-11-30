@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Page, Route } from '@playwright/test';
 
 const FIXTURE_API_PATH = '/__club_fixture__';
@@ -106,8 +107,25 @@ function json(route: Route, body: unknown, status = 200): Promise<void> {
   return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 }
 
-export async function installConfiguredClubFixture(page: Page, options: { promotionMutations?: boolean } = {}): Promise<void> {
-  const promotions: Array<{ promotionId: string; title: string; description: string; status: string; startsAtISO: string; endsAtISO: string; createdAtISO: string; updatedAtISO: string }> = [...adminPromotionFixture];
+// The fixture uses only unambiguous times from the participating 2026 test cases.
+const fixtureZone = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+function fixtureAuthoringInstant(local: string): string {
+  const nominal = Date.parse(`${local}:00.000Z`);
+  const displayed = fixtureZone.format(new Date(nominal)).replace(' ', 'T');
+  const difference = nominal - Date.parse(`${displayed}:00.000Z`);
+  return new Date(nominal + difference).toISOString();
+}
+
+export async function installConfiguredClubFixture(page: Page, options: {
+  promotionMutations?: boolean;
+  loseCreateResponse?: () => Promise<void>;
+} = {}): Promise<void> {
+  type Promotion = { promotionId: string; title: string; description: string; status: string; startsAtISO: string; endsAtISO: string; createdAtISO: string; updatedAtISO: string };
+  const promotions: Promotion[] = [...adminPromotionFixture];
+  const createAttempts = new Map<string, { body: unknown; promotion: Promotion }>();
   await page.route('**/*.js', async (route) => {
     const response = await route.fetch();
     let body = await response.text();
@@ -126,23 +144,13 @@ export async function installConfiguredClubFixture(page: Page, options: { promot
       changed = true;
     }
 
-    const accessTokenMethod = `async getAccessToken() {
-    await this.initialize();
-    if (!this.isCognitoMode || !this.client) {
-      return null;
-    }`;
+    const accessTokenMethod = 'async getAccessToken() {';
     if (body.includes(accessTokenMethod)) {
-      body = body.replace(
-        accessTokenMethod,
-        `async getAccessToken() {
-    await this.initialize();
+      body = body.replace(accessTokenMethod, `${accessTokenMethod}
     if (!this.isCognitoMode) {
+      if (!this.sessionIdentity()) this.sessionIdentity.set({});
       return "${FIXTURE_TOKEN}";
-    }
-    if (!this.client) {
-      return null;
-    }`
-      );
+    }`);
       changed = true;
     }
 
@@ -162,18 +170,74 @@ export async function installConfiguredClubFixture(page: Page, options: { promot
       await json(route, { items: promotions });
       return;
     }
+    const detail = path.match(/^\/admin\/club\/promotions\/([^/]+)$/);
+    if (detail && ['GET', 'PATCH', 'DELETE'].includes(method)) {
+      const index = promotions.findIndex(promotion => promotion.promotionId === detail[1]);
+      const promotion = promotions[index];
+      if (!promotion) {
+        await json(route, { error: 'PROMOTION_NOT_FOUND' }, 404);
+        return;
+      }
+      if (method === 'GET') {
+        await json(route, { promotion });
+        return;
+      }
+      if (options.promotionMutations) {
+        const { expectedUpdatedAtISO, title, description, status, startsAtLocal, endsAtLocal } = route.request().postDataJSON();
+        if (expectedUpdatedAtISO !== promotion.updatedAtISO) {
+          await json(route, { error: 'PROMOTION_CONFLICT' }, 409);
+          return;
+        }
+        if (method === 'DELETE') {
+          promotions.splice(index, 1);
+          await json(route, { deleted: true, promotionId: promotion.promotionId });
+          return;
+        }
+        const updated = {
+          ...promotion, title: title ?? promotion.title, description: description ?? promotion.description,
+          status: status ?? promotion.status,
+          startsAtISO: startsAtLocal ? fixtureAuthoringInstant(startsAtLocal) : promotion.startsAtISO,
+          endsAtISO: endsAtLocal ? fixtureAuthoringInstant(endsAtLocal) : promotion.endsAtISO,
+          updatedAtISO: new Date(Date.parse(promotion.updatedAtISO) + 1).toISOString(),
+        };
+        promotions[index] = updated;
+        await json(route, { promotion: updated });
+        return;
+      }
+    }
     if (options.promotionMutations && method === 'POST' && path === '/admin/club/promotions') {
       const body = route.request().postDataJSON();
+      const key = route.request().headers()['idempotency-key'];
       const keys = ['title', 'description', 'status', 'startsAtLocal', 'endsAtLocal'];
-      if (!route.request().headers()['idempotency-key'] || Object.keys(body).sort().join() !== [...keys].sort().join() ||
-          keys.some(key => typeof body[key] !== 'string' || !body[key]) || !['active', 'inactive'].includes(body.status) ||
+      if (!key || Object.keys(body).sort().join() !== keys.sort().join() ||
+          keys.some(field => typeof body[field] !== 'string' || !body[field]) || !['active', 'inactive'].includes(body.status) ||
           !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(body.startsAtLocal) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(body.endsAtLocal)) {
-        await json(route, { error: 'VALIDATION_ERROR' }, 400); return;
+        await json(route, { error: 'VALIDATION_ERROR' }, 400);
+        return;
       }
-      const promotion = { promotionId: '33333333-3333-4333-8333-333333333333', title: body.title, description: body.description, status: body.status,
-        startsAtISO: '2026-12-01T16:00:00.000Z', endsAtISO: '2026-12-02T16:00:00.000Z', createdAtISO: '2026-11-21T12:00:00.000Z', updatedAtISO: '2026-11-21T12:00:00.000Z' };
+      const first = createAttempts.get(key);
+      if (first) {
+        if (JSON.stringify(first.body) !== JSON.stringify(body)) {
+          await json(route, { error: 'IDEMPOTENCY_CONFLICT' }, 409);
+          return;
+        }
+        await json(route, { promotion: first.promotion, replayed: true });
+        return;
+      }
+      const promotion = {
+        promotionId: randomUUID(), title: body.title, description: body.description, status: body.status,
+        startsAtISO: fixtureAuthoringInstant(body.startsAtLocal), endsAtISO: fixtureAuthoringInstant(body.endsAtLocal),
+        createdAtISO: '2026-11-21T12:00:00.000Z', updatedAtISO: '2026-11-21T12:00:00.000Z',
+      };
       promotions.push(promotion);
-      await json(route, { promotion, replayed: false }, 201); return;
+      createAttempts.set(key, { body, promotion });
+      if (options.loseCreateResponse) {
+        await options.loseCreateResponse();
+        await route.abort('failed');
+        return;
+      }
+      await json(route, { promotion, replayed: false }, 201);
+      return;
     }
     if (method === 'GET' && path === '/admin/club/clients') {
       await json(route, { items: configuredClubClients });
