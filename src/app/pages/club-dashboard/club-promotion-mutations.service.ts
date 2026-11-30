@@ -280,7 +280,7 @@ export class ClubPromotionMutations {
 
     if (this.isMissing(error)) {
       this.finish(attempt, 'missing', 'La promoción ya no existe. Se actualizará el catálogo.');
-    } else if (error instanceof AdminClubApiError && error.code === 'PROMOTION_CONFLICT') {
+    } else if (!afterUncertain && error instanceof AdminClubApiError && error.code === 'PROMOTION_CONFLICT') {
       this.stateValue.set({ phase: 'reconcile', operation, reason: 'conflict', checking: false, message: '' });
     } else if (afterUncertain || ambiguous) {
       this.stateValue.set({

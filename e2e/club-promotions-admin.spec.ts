@@ -490,6 +490,51 @@ test('requires a read after a lost DELETE response and describes absence without
   expect([writes, reads]).toEqual([1, 1]);
 });
 
+for (const method of ['PATCH', 'DELETE'] as const) {
+  test(`keeps ${method} recovery guarded after an uncertain retry conflicts`, async ({ page, context }) => {
+    const promotion = adminPromotionFixture[1];
+    const writes: Request[] = [];
+    await installConfiguredClubFixture(page, { promotionMutations: true });
+    await page.route(`**${promotionPath}/${promotion.promotionId}`, async route => {
+      if (route.request().method() === 'GET') {
+        await route.fulfill({ json: { promotion } });
+      } else {
+        writes.push(route.request());
+        if (writes.length === 1) await route.abort('failed');
+        else await route.fulfill({ status: 409, json: { error: 'PROMOTION_CONFLICT' } });
+      }
+    });
+    await page.goto(clubPromotionsUrl);
+    if (method === 'PATCH') {
+      await page.getByRole('button', { name: 'Editar ' + promotion.title }).click();
+      await page.getByLabel('Descripción').fill('Cambio pendiente');
+      await page.getByRole('button', { name: 'Guardar cambios' }).click();
+    } else {
+      await page.getByRole('button', { name: 'Eliminar ' + promotion.title }).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Eliminar promoción' }).click();
+    }
+    const marker = await page.evaluate(key => localStorage.getItem(key), unresolvedMarker);
+    expect(marker).toBeTruthy();
+    await page.getByRole('button', { name: 'Consultar versión actual' }).click();
+    await page.getByRole('button', { name: 'Revisar otro intento' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: method === 'PATCH' ? 'Guardar cambios' : 'Eliminar promoción' }).click();
+    await expect(page.getByRole('heading', { name: 'Resultado pendiente de verificar' })).toBeVisible();
+    await page.getByRole('button', { name: 'Consultar versión actual' }).click();
+    await expect(page.getByRole('button', { name: 'Revisar otro intento' })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Descartar mis cambios|Cancelar eliminación|Conservar mis cambios sobre esta versión|Revisar para eliminar/ })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Eliminar ' + promotion.title })).toBeDisabled();
+    expect(await page.evaluate(key => localStorage.getItem(key), unresolvedMarker)).toBe(marker);
+    const second = await context.newPage();
+    await installConfiguredClubFixture(second, { promotionMutations: true });
+    await second.goto(clubPromotionsUrl);
+    await expect(second.getByText('Cambios bloqueados en este navegador')).toBeVisible();
+    expect(writes).toHaveLength(2);
+    expect(writes.map(request => request.method())).toEqual([method, method]);
+    expect(writes[1].postDataJSON()).toEqual(writes[0].postDataJSON());
+    expect(writes[0].postDataJSON().expectedUpdatedAtISO).toBe(promotion.updatedAtISO);
+  });
+}
+
 test('shows an authentication rejection without reporting a successful save', async ({ page }) => {
   const promotion = adminPromotionFixture[1];
   await installConfiguredClubFixture(page, { promotionMutations: true });

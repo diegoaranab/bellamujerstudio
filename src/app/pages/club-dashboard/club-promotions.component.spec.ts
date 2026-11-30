@@ -250,4 +250,74 @@ describe('promotion mutation lifecycle', () => {
     expect(updatePromotion.mock.calls[1]).toEqual(updatePromotion.mock.calls[0]);
     expect(service.outcome()?.kind).toBe('success');
   });
+
+  it.each(['update', 'delete'] as const)('preserves uncertainty and the fence across repeated %s retry conflicts', async kind => {
+    service = setup();
+    const write = kind === 'update' ? updatePromotion : deletePromotion;
+    const patch = { expectedUpdatedAtISO: promotion.updatedAtISO, title: 'Editado' };
+    write.mockReturnValueOnce(throwError(() => new AdminClubApiError('network', 'Red')))
+      .mockReturnValue(throwError(() => new AdminClubApiError('conflict', 'Conflicto', 'PROMOTION_CONFLICT')));
+    getPromotion.mockReturnValue(of({ promotion }));
+    if (kind === 'update') service.update(promotion, patch);
+    else service.delete(promotion);
+    await settle();
+    const marker = localStorage.getItem(fence);
+    expect(marker).not.toBeNull();
+    for (let i = 0; i < 2; i++) {
+      service.checkCurrent();
+      service.retryConditional(promotion);
+      expect(service.state()).toMatchObject({ phase: 'reconcile', reason: 'uncertain' });
+      service.checkCurrent();
+      service.acceptCurrent();
+      expect(service.state()).toMatchObject({ phase: 'reconcile', reason: 'uncertain', current: promotion });
+      expect(localStorage.getItem(fence)).toBe(marker);
+      service.create(draft);
+      service.update(promotion, patch);
+      service.delete(promotion);
+      expect(write).toHaveBeenCalledTimes(i + 2);
+      expect(createPromotion).not.toHaveBeenCalled();
+      expect(kind === 'update' ? deletePromotion : updatePromotion).not.toHaveBeenCalled();
+    }
+    expect(write.mock.calls[1]).toEqual(write.mock.calls[0]);
+    expect(write.mock.calls[2]).toEqual(write.mock.calls[0]);
+    const current = kind === 'update' ? { ...promotion, updatedAtISO: '2026-01-03T00:00:00.000Z' } : null;
+    getPromotion.mockReturnValue(current ? of({ promotion: current }) :
+      throwError(() => new AdminClubApiError('not-found', 'Ausente', 'PROMOTION_NOT_FOUND')));
+    service.checkCurrent();
+    expect(service.state()).toMatchObject({ phase: 'reconcile', reason: 'uncertain', current });
+    service.acceptCurrent();
+    expect(service.state()).toBeNull();
+    expect(localStorage.getItem(fence)).toBeNull();
+  });
+
+  it('retains uncertain recovery after a failed read and a nonconclusive retry rejection', async () => {
+    service = setup();
+    updatePromotion.mockReturnValueOnce(throwError(() => new AdminClubApiError('network', 'Red')))
+      .mockReturnValueOnce(throwError(() => new AdminClubApiError('authentication', 'Sesión')));
+    getPromotion.mockReturnValueOnce(throwError(() => new AdminClubApiError('server', 'Servidor')))
+      .mockReturnValue(of({ promotion }));
+    service.update(promotion, { expectedUpdatedAtISO: promotion.updatedAtISO, title: 'Editado' });
+    await settle();
+    const marker = localStorage.getItem(fence);
+    service.checkCurrent();
+    service.acceptCurrent();
+    expect(service.state()).toMatchObject({ phase: 'reconcile', reason: 'uncertain', current: undefined });
+    service.checkCurrent();
+    service.retryConditional(promotion);
+    expect(service.state()).toMatchObject({ phase: 'reconcile', reason: 'uncertain' });
+    expect(localStorage.getItem(fence)).toBe(marker);
+  });
+
+  it('retains ordinary initial conflict recovery', async () => {
+    service = setup();
+    deletePromotion.mockReturnValue(throwError(() => new AdminClubApiError('conflict', 'Conflicto', 'PROMOTION_CONFLICT')));
+    getPromotion.mockReturnValue(of({ promotion }));
+    service.delete(promotion);
+    await settle();
+    expect(service.state()).toMatchObject({ phase: 'reconcile', reason: 'conflict' });
+    service.checkCurrent();
+    service.acceptCurrent();
+    expect(service.state()).toBeNull();
+    expect(localStorage.getItem(fence)).toBeNull();
+  });
 });
