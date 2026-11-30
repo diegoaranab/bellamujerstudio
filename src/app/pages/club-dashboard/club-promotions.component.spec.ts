@@ -1,9 +1,13 @@
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Subject, of, throwError } from 'rxjs';
 import { vi } from 'vitest';
 import { AdminClubApiClient, AdminClubApiError } from '../../core/services/admin-club-api.client';
 import { CLUB_PROMOTION_ADMIN_CAPABILITIES } from './club-promotion-admin.config';
-import { ClubPromotionsComponent, formatPromotionSchedule } from './club-promotions.component';
+import { ClubPromotionsComponent } from './club-promotions.component';
+import { changedPromotionFields, createPromotionForm, editorValues, formatPromotionSchedule, rebasePromotionDraft } from './club-promotion-editor';
+import { AuthService } from '../../core/auth/auth.service';
+import { ClubPromotionMutations } from './club-promotion-mutations.service';
 
 const promotion = { promotionId: 'private-id', title: 'Título '.repeat(20), description: 'Descripción '.repeat(40), status: 'active' as const, startsAtISO: '2026-11-21T19:05:00.000Z', endsAtISO: '2026-11-30T18:00:00.000Z', createdAtISO: '2026-01-01T00:00:00.000Z', updatedAtISO: '2026-01-02T00:00:00.000Z' };
 
@@ -46,95 +50,204 @@ describe('ClubPromotionsComponent', () => {
 });
 
 
-describe('promotion creation', () => {
-  const api = { isConfigured: true, listPromotions: vi.fn(), createPromotion: vi.fn() };
-  const uuid = '11111111-1111-4111-8111-111111111111';
-  function setup(enabled = true) {
-    api.listPromotions.mockReturnValue(of({ items: [] }));
-    TestBed.configureTestingModule({ imports: [ClubPromotionsComponent], providers: [{ provide: AdminClubApiClient, useValue: api }, { provide: CLUB_PROMOTION_ADMIN_CAPABILITIES, useValue: { mutationsEnabled: enabled } }] });
-    const fixture = TestBed.createComponent(ClubPromotionsComponent); fixture.detectChanges(); return fixture;
-  }
-  function open(fixture: ReturnType<typeof setup>) { fixture.nativeElement.querySelector('button').click(); fixture.detectChanges(); }
-  function fill(fixture: ReturnType<typeof setup>) {
-    const form = (fixture.componentInstance as any).form;
-    form.setValue({ title: 'Título', description: 'Descripción', status: 'active', startsAtLocal: '2026-12-01T10:00', endsAtLocal: '2026-12-02T10:00' });
-    return form;
-  }
-  beforeEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); api.isConfigured = true; });
-  it('keeps controls and mutations absent without capability or configuration', () => {
-    const fixture = setup(false); expect(fixture.nativeElement.textContent).not.toContain('Nueva promoción'); expect(api.createPromotion).not.toHaveBeenCalled();
-  });
-  it('hides controls when unconfigured', () => { api.isConfigured = false; const fixture = setup(); expect(fixture.nativeElement.textContent).not.toContain('Nueva promoción'); });
-  it('requires explicit status, valid bounded trimmed text and an ordered interval', () => {
-    const fixture = setup(); open(fixture); const form = (fixture.componentInstance as any).form;
-    expect(form.value.status).toBe(''); expect(form.invalid).toBe(true);
-    fill(fixture); expect(form.valid).toBe(true);
-    for (const [field, values] of Object.entries({ title: ['', ' x', 'x'.repeat(101)], description: ['', 'x ', 'x'.repeat(501)], startsAtLocal: [''], endsAtLocal: ['', '2026-12-01T10:00'] })) {
-      for (const value of values) { fill(fixture); form.controls[field].setValue(value); expect(form.invalid).toBe(true); }
+const draft = {
+  title: 'Título', description: 'Descripción', status: 'active' as const,
+  startsAtLocal: '2026-12-01T10:00', endsAtLocal: '2026-12-02T10:00',
+};
+
+describe('promotion authoring and reconciliation', () => {
+  it('requires explicit status and valid calendar dates, precision, content and interval', () => {
+    const form = createPromotionForm();
+    expect(form.value.status).toBe('');
+    expect(form.invalid).toBe(true);
+    form.setValue(draft);
+    expect(form.valid).toBe(true);
+    for (const [field, values] of Object.entries({
+      title: ['', ' x', 'x'.repeat(101), 'x\nx'],
+      description: ['', 'x ', 'x'.repeat(501), 'x\tx'], status: ['', 'paused'],
+      startsAtLocal: ['', '2026-02-29T10:00', '2026-12-01T24:00', '2026-12-01T10:00:00', '2026-12-01T10:00Z'],
+      endsAtLocal: ['', '2026-12-01T10:00', '2026-11-30T10:00'],
+    })) {
+      for (const value of values) {
+        form.setValue(draft);
+        form.get(field)!.setValue(value);
+        expect(form.invalid, `${field}: ${value}`).toBe(true);
+      }
     }
-    form.reset(); fixture.nativeElement.querySelector('form').dispatchEvent(new Event('submit')); fixture.detectChanges();
-    expect(fixture.nativeElement.querySelector('[role="alert"]').textContent).toContain('Revisa'); expect(api.createPromotion).not.toHaveBeenCalled();
+    form.setValue({ ...draft, title: '🌸'.repeat(100), description: 'Una línea\nOtra línea' });
+    expect(form.valid).toBe(true);
   });
-  for (const kind of ['network', 'server'] as const) it(`retries ${kind} with the same frozen attempt`, () => {
-    const response = new Subject<any>(); api.createPromotion.mockReturnValueOnce(response).mockReturnValueOnce(of({}));
-    const random = vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(uuid);
-    const fixture = setup(); open(fixture); fill(fixture); const component = fixture.componentInstance as any;
-    component.submit(); component.submit(); expect(api.createPromotion).toHaveBeenCalledTimes(1);
-    expect(api.createPromotion).toHaveBeenCalledWith({ title: 'Título', description: 'Descripción', status: 'active', startsAtLocal: '2026-12-01T10:00', endsAtLocal: '2026-12-02T10:00' }, uuid);
-    response.error(new AdminClubApiError(kind, 'Error seguro')); fixture.detectChanges();
-    expect(component.form.disabled).toBe(true); component.retryCreate();
-    expect(api.createPromotion.mock.calls[1]).toEqual(api.createPromotion.mock.calls[0]); expect(random).toHaveBeenCalledTimes(1);
-    expect(component.pending()).toBeNull(); expect(component.editorOpen()).toBe(false); expect(api.listPromotions).toHaveBeenCalledTimes(2);
+
+  it('resolves Mexico City midnight and historic DST using the IANA zone', () => {
+    expect(editorValues({
+      ...promotion, startsAtISO: '2026-12-01T06:00:00.000Z', endsAtISO: '2021-07-09T05:05:00.000Z',
+    })).toMatchObject({ startsAtLocal: '2026-12-01T00:00', endsAtLocal: '2021-07-09T00:05' });
   });
-  it('preserves an uncertain attempt through authentication failure and resolves it on retry success', () => {
-    api.createPromotion
-      .mockReturnValueOnce(throwError(() => new AdminClubApiError('network', 'Red')))
-      .mockReturnValueOnce(throwError(() => new AdminClubApiError('authentication', 'Sesión')))
-      .mockReturnValueOnce(of({}));
-    const random = vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(uuid);
-    const fixture = setup(); open(fixture); fill(fixture); const component = fixture.componentInstance as any;
-    component.submit();
-    const firstCall = api.createPromotion.mock.calls[0];
-    const pendingAfterNetwork = component.pending();
-    expect(pendingAfterNetwork.uncertain).toBe(true);
-    component.retryCreate(); fixture.detectChanges();
-    expect(api.createPromotion).toHaveBeenCalledTimes(2);
-    expect(component.pending()).toEqual(pendingAfterNetwork);
-    expect(component.form.disabled).toBe(true); expect(component.editorOpen()).toBe(true);
-    expect(api.createPromotion.mock.calls[1][0]).toBe(firstCall[0]);
-    expect(api.createPromotion.mock.calls[1][1]).toBe(firstCall[1]);
-    expect(random).toHaveBeenCalledTimes(1);
-    component.retryCreate(); fixture.detectChanges();
-    expect(api.createPromotion).toHaveBeenCalledTimes(3);
-    expect(api.createPromotion.mock.calls[2][0]).toBe(firstCall[0]);
-    expect(api.createPromotion.mock.calls[2][1]).toBe(firstCall[1]);
-    expect(random).toHaveBeenCalledTimes(1);
-    expect(component.pending()).toBeNull(); expect(component.editorOpen()).toBe(false);
-    expect(api.listPromotions).toHaveBeenCalledTimes(2);
+
+  it('keeps server precision on unrelated edits and pairs schedule endpoints on a change', () => {
+    const original = { ...promotion, startsAtISO: '2026-11-21T19:05:59.123Z' };
+    const values = editorValues(original);
+    const token = { expectedUpdatedAtISO: original.updatedAtISO };
+    expect(changedPromotionFields(original, values)).toEqual(token);
+    expect(changedPromotionFields(original, { ...values, title: 'Nuevo' })).toEqual({ ...token, title: 'Nuevo' });
+    expect(changedPromotionFields(original, { ...values, endsAtLocal: '2026-11-30T19:00' })).toEqual({
+      ...token, startsAtLocal: '2026-11-21T13:05', endsAtLocal: '2026-11-30T19:00',
+    });
   });
-  it('preserves an uncertain attempt when a retry fails configuration', () => {
-    api.createPromotion
-      .mockReturnValueOnce(throwError(() => new AdminClubApiError('server', 'Servidor')))
-      .mockReturnValueOnce(throwError(() => new AdminClubApiError('configuration', 'Configuración')));
-    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(uuid);
-    const fixture = setup(); open(fixture); fill(fixture); const component = fixture.componentInstance as any;
-    component.submit(); const attempt = component.pending(); component.retryCreate(); fixture.detectChanges();
-    expect(component.pending()).toEqual(attempt); expect(component.pending().uncertain).toBe(true);
-    expect(component.form.disabled).toBe(true);
-    expect(api.createPromotion.mock.calls[1]).toEqual(api.createPromotion.mock.calls[0]);
+
+  it('allows content edits with an unchanged canonical interval shorter than a minute', () => {
+    const baseline = { ...promotion, description: 'Descripción histórica', endsAtISO: '2026-11-21T19:05:30.000Z' };
+    const original = editorValues(baseline);
+    const form = createPromotionForm((start, end) => start === original.startsAtLocal && end === original.endsAtLocal);
+    form.setValue({ ...original, title: 'Otro título' });
+    expect(form.valid).toBe(true);
+    expect(changedPromotionFields(baseline, form.getRawValue() as typeof draft)).toEqual({
+      expectedUpdatedAtISO: baseline.updatedAtISO, title: 'Otro título',
+    });
+    form.controls.startsAtLocal.setValue('2026-11-21T13:06');
+    expect(form.hasError('interval')).toBe(true);
   });
-  it('clears an initial deterministic authentication failure without marking it uncertain', () => {
-    api.createPromotion.mockReturnValue(throwError(() => new AdminClubApiError('authentication', 'Sesión')));
-    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(uuid);
-    const fixture = setup(); open(fixture); fill(fixture); const component = fixture.componentInstance as any;
-    component.submit(); fixture.detectChanges();
-    expect(component.pending()).toBeNull(); expect(component.form.enabled).toBe(true);
-    expect(component.editorOpen()).toBe(true);
+
+  it('rebases only fields edited by the administrator, including independent schedule endpoints', () => {
+    const current = { ...promotion, title: 'Título del servidor', endsAtISO: '2026-12-01T17:30:00.000Z' };
+    const mine = { ...editorValues(promotion), description: 'Descripción local', startsAtLocal: '2026-11-21T14:00' };
+    expect(rebasePromotionDraft(promotion, current, mine)).toMatchObject({
+      title: current.title, description: mine.description, startsAtLocal: mine.startsAtLocal, endsAtLocal: '2026-12-01T11:30',
+    });
   });
-  for (const code of ['VALIDATION_ERROR', 'PROMOTION_CATALOG_FULL', 'IDEMPOTENCY_CONFLICT'] as const) it(`shows safe ${code} error`, () => {
-    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(uuid);
-    api.createPromotion.mockReturnValue(throwError(() => new AdminClubApiError('validation', 'Mensaje seguro', code)));
-    const fixture = setup(); open(fixture); fill(fixture); (fixture.componentInstance as any).submit(); fixture.detectChanges();
-    expect(fixture.nativeElement.textContent).toContain('Mensaje seguro'); expect((fixture.componentInstance as any).form.enabled).toBe(true);
+});
+
+describe('promotion mutation lifecycle', () => {
+  const fence = 'bella-mujer.promotion-write-fence.v1';
+  const createPromotion = vi.fn();
+  const updatePromotion = vi.fn();
+  const deletePromotion = vi.fn();
+  const getPromotion = vi.fn();
+  const listPromotions = vi.fn();
+  const originalLocks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  let session: ReturnType<typeof signal<object | null>>;
+  let service: ClubPromotionMutations;
+  let configured: boolean;
+  let request: Subject<{ promotion: typeof promotion; replayed: boolean }>;
+
+  function setup(enabled = true) {
+    TestBed.configureTestingModule({ providers: [
+      { provide: AdminClubApiClient, useValue: { isConfigured: configured, createPromotion, updatePromotion, deletePromotion, getPromotion, listPromotions } },
+      { provide: CLUB_PROMOTION_ADMIN_CAPABILITIES, useValue: { mutationsEnabled: enabled } },
+      { provide: AuthService, useValue: { adminSession: session } },
+    ] });
+    return TestBed.inject(ClubPromotionMutations);
+  }
+
+  const settle = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    TestBed.tick();
+  };
+
+  beforeEach(() => {
+    localStorage.removeItem(fence);
+    vi.resetAllMocks();
+    configured = true;
+    session = signal({});
+    request = new Subject();
+    createPromotion.mockReturnValue(request);
+    listPromotions.mockReturnValue(of({ items: [] }));
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true, value: { request: async (_name: string, callback: () => boolean) => callback() },
+    });
+  });
+
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    localStorage.removeItem(fence);
+    if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
+    else Reflect.deleteProperty(navigator, 'locks');
+  });
+
+  it.each(['capability', 'API configuration'])('blocks every mutation without %s', async option => {
+    configured = option !== 'API configuration';
+    service = setup(option !== 'capability');
+    service.create(draft);
+    service.update(promotion, { expectedUpdatedAtISO: promotion.updatedAtISO, title: 'Changed' });
+    service.delete(promotion);
+    await settle();
+    expect(createPromotion).not.toHaveBeenCalled();
+    expect(updatePromotion).not.toHaveBeenCalled();
+    expect(deletePromotion).not.toHaveBeenCalled();
+    expect(localStorage.getItem(fence)).toBeNull();
+  });
+
+  it('retains an exact frozen attempt through lost responses and definitive retry errors', async () => {
+    service = setup();
+    service.create(draft);
+    service.create(draft);
+    service.delete(promotion);
+    await settle();
+    const originalCall = createPromotion.mock.calls[0];
+    expect(createPromotion).toHaveBeenCalledTimes(1);
+    expect(Object.isFrozen(originalCall[0])).toBe(true);
+    expect(localStorage.getItem(fence)).toMatch(/^[a-f0-9-]{36}$/);
+    expect(localStorage.getItem(fence)).not.toEqual(originalCall[1]);
+    expect(deletePromotion).not.toHaveBeenCalled();
+    request.error(new AdminClubApiError('server', 'Servidor'));
+    createPromotion.mockReturnValueOnce(throwError(() => new AdminClubApiError('authentication', 'Sesión')))
+      .mockReturnValueOnce(of({ promotion, replayed: true }));
+    service.retryCreate();
+    expect(service.state()?.phase).toBe('retry-create');
+    service.retryCreate();
+    expect(createPromotion.mock.calls).toEqual([originalCall, originalCall, originalCall]);
+    expect(createPromotion.mock.calls[2][0]).toBe(originalCall[0]);
+    expect(service.outcome()?.kind).toBe('success');
+    expect(localStorage.getItem(fence)).toBeNull();
+  });
+
+  it.each(['logout', 'expiration', 'identity change'])('isolates an abandoned attempt after %s', async (change) => {
+    service = setup();
+    service.create(draft);
+    await settle();
+    if (change !== 'identity change') {
+      session.set(null);
+      expect(service.state()).toBeNull();
+      TestBed.tick();
+    }
+    session.set({});
+    TestBed.tick();
+    expect(service.state()).toBeNull();
+    expect(service.blocked()).toBe(true);
+    service.retryCreate();
+    service.create(draft);
+    request.next({ promotion, replayed: false });
+    expect(createPromotion).toHaveBeenCalledTimes(1);
+    expect(service.outcome()).toBeNull();
+    expect(localStorage.getItem(fence)).not.toBeNull();
+  });
+
+  it('fails closed when the browser cannot serialize claims', async () => {
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+    service = setup();
+    service.create(draft);
+    await settle();
+    expect(service.blocked()).toBe(true);
+    expect(createPromotion).not.toHaveBeenCalled();
+    expect(localStorage.getItem(fence)).toBeNull();
+  });
+
+  it('holds ambiguous writes when the detail read still has the original revision', async () => {
+    service = setup();
+    updatePromotion.mockReturnValueOnce(throwError(() => new AdminClubApiError('network', 'Red')))
+      .mockReturnValueOnce(of({ promotion: { ...promotion, title: 'Editado' } }));
+    getPromotion.mockReturnValue(of({ promotion }));
+    const patch = { expectedUpdatedAtISO: promotion.updatedAtISO, title: 'Editado' };
+    service.update(promotion, patch);
+    await settle();
+    service.checkCurrent();
+    service.acceptCurrent();
+    expect(service.state()?.phase).toBe('reconcile');
+    expect(updatePromotion).toHaveBeenCalledTimes(1);
+    service.retryConditional(promotion);
+    expect(updatePromotion).toHaveBeenCalledTimes(2);
+    expect(updatePromotion.mock.calls[1]).toEqual(updatePromotion.mock.calls[0]);
+    expect(service.outcome()?.kind).toBe('success');
   });
 });

@@ -104,6 +104,32 @@ describe('AuthService', () => {
     await expect(service.getAccessToken()).resolves.toBe('access-token');
   });
 
+  it('gives token changes a new opaque session and invalidates it at logout initiation', async () => {
+    const client = createClient({ access_token: 'first', expired: false });
+    const { service } = configure(client);
+    await service.initialize();
+    const first = service.adminSession();
+    expect(first).not.toBeNull();
+    expect(Object.keys(first!)).toEqual([]);
+    await service.getAccessToken();
+    expect(service.adminSession()).toBe(first);
+
+    vi.mocked(client.getUser).mockResolvedValue({ access_token: 'second', expired: false });
+    await service.getAccessToken();
+    expect(service.adminSession()).not.toBe(first);
+
+    let returnRead!: (user: OidcUser) => void;
+    vi.mocked(client.getUser).mockReturnValueOnce(new Promise(resolve => { returnRead = resolve; }));
+    const read = service.getAccessToken();
+    await Promise.resolve();
+    const logout = service.logout();
+    expect(service.adminSession()).toBeNull();
+    returnRead({ access_token: 'second', expired: false });
+    await expect(read).resolves.toBeNull();
+    await logout;
+    expect(service.adminSession()).toBeNull();
+  });
+
   it('never falls back to an ID token for authenticated API requests', async () => {
     const client = createClient({ id_token: 'id-token', expired: false });
     const { service } = configure(client);

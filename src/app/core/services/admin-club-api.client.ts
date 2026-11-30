@@ -264,21 +264,22 @@ export class AdminClubApiClient {
     );
   }
 
-  getPromotion(promotionId: string): Observable<AdminClubPromotionDetailResponse> {
+  getPromotion(promotionId: string, expectedSession?: object): Observable<AdminClubPromotionDetailResponse> {
     if (!promotionId) return throwError(() => this.promotionValidationError());
     return this.withAccessToken((headers) =>
       this.http.get<unknown>(`${this.baseUrl}/admin/club/promotions/${encodeURIComponent(promotionId)}`, { headers }).pipe(
         map((response) => {
-          if (!this.isPromotionDetailResponse(response)) throw this.safePromotionServerError();
+          if (!this.isPromotionDetailResponse(response) || response.promotion.promotionId !== promotionId) throw this.safePromotionServerError();
           return response;
         })
-      ), true
+      ), true, expectedSession
     );
   }
 
   createPromotion(
     request: AdminClubPromotionCreateRequest,
-    idempotencyKey: string
+    idempotencyKey: string,
+    expectedSession?: object
   ): Observable<AdminClubPromotionCreateResponse> {
     if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
       return throwError(() => this.promotionValidationError());
@@ -298,13 +299,14 @@ export class AdminClubApiClient {
           if (!this.isPromotionCreateResponse(response)) throw this.safePromotionServerError();
           return response;
         })
-      ), true
+      ), true, expectedSession
     );
   }
 
   updatePromotion(
     promotionId: string,
-    request: AdminClubPromotionUpdateRequest
+    request: AdminClubPromotionUpdateRequest,
+    expectedSession?: object
   ): Observable<AdminClubPromotionDetailResponse> {
     if (!promotionId || !request || typeof request.expectedUpdatedAtISO !== 'string' || !request.expectedUpdatedAtISO) {
       return throwError(() => this.promotionValidationError());
@@ -318,16 +320,17 @@ export class AdminClubApiClient {
     return this.withAccessToken((headers) =>
       this.http.patch<unknown>(`${this.baseUrl}/admin/club/promotions/${encodeURIComponent(promotionId)}`, body, { headers }).pipe(
         map((response) => {
-          if (!this.isPromotionDetailResponse(response)) throw this.safePromotionServerError();
+          if (!this.isPromotionDetailResponse(response) || response.promotion.promotionId !== promotionId) throw this.safePromotionServerError();
           return response;
         })
-      ), true
+      ), true, expectedSession
     );
   }
 
   deletePromotion(
     promotionId: string,
-    request: AdminClubPromotionDeleteRequest
+    request: AdminClubPromotionDeleteRequest,
+    expectedSession?: object
   ): Observable<AdminClubPromotionDeleteResponse> {
     if (!promotionId || !request || typeof request.expectedUpdatedAtISO !== 'string' || !request.expectedUpdatedAtISO) {
       return throwError(() => this.promotionValidationError());
@@ -337,10 +340,10 @@ export class AdminClubApiClient {
         headers, body: { expectedUpdatedAtISO: request.expectedUpdatedAtISO }
       }).pipe(
         map((response) => {
-          if (!this.isPromotionDeleteResponse(response)) throw this.safePromotionServerError();
+          if (!this.isPromotionDeleteResponse(response) || response.promotionId !== promotionId) throw this.safePromotionServerError();
           return response;
         })
-      ), true
+      ), true, expectedSession
     );
   }
 
@@ -361,7 +364,8 @@ export class AdminClubApiClient {
 
   private withAccessToken<T>(
     request: (headers: HttpHeaders) => Observable<T>,
-    promotion = false
+    promotion = false,
+    expectedSession?: object
   ): Observable<T> {
     if (!this.isConfigured) {
       return throwError(
@@ -375,7 +379,7 @@ export class AdminClubApiClient {
 
     return defer(() => from(this.auth.getAccessToken())).pipe(
       switchMap((accessToken) => {
-        if (!accessToken) {
+        if (!accessToken || (expectedSession && this.auth.adminSession() !== expectedSession)) {
           return throwError(
             () =>
               new AdminClubApiError(

@@ -1,42 +1,149 @@
+@let mutationState = mutations?.state();
+@let outcome = mutations?.outcome();
 <section class="promotions" aria-labelledby="promotions-title">
   <header class="promotions__header">
-    <div class="heading-row"><h2 id="promotions-title" tabindex="-1">Promociones</h2>
-      @if (configured && mutationsEnabled && !editorOpen()) { <button type="button" (click)="openEditor()">Nueva promoción</button> }
+    <div class="heading-row">
+      <h2 #pageTitle id="promotions-title" tabindex="-1">Promociones</h2>
+      @if (mutations?.session() && !editor() && !mutationState && !mutations?.blocked()) {
+        <button #newPromotionButton type="button" class="button button--primary" (click)="openEditor($event)">Nueva promoción</button>
+      }
     </div>
     <p>Consulta las promociones del Club y su vigencia.</p>
     <p class="timezone">Horarios de Ciudad de México</p>
+    @if (mutations) {
+      <p class="visibility-note">Una promoción activa puede mostrarse durante su vigencia. Si hay varias elegibles, el Club muestra la de inicio más reciente.</p>
+    }
   </header>
-  @if (success()) { <p class="notice" role="status">{{ success() }}</p> }
-  @if (configured && mutationsEnabled && editorOpen()) {
-    <form class="editor" [formGroup]="form" (ngSubmit)="submit()" novalidate>
-      <h3>Nueva promoción</h3>
+
+  @if (mutations?.blocked()) {
+    <section class="recovery" aria-labelledby="storage-recovery-title">
+      <h3 id="storage-recovery-title">Cambios bloqueados en este navegador</h3>
+      <p role="alert">Si hay una solicitud pendiente en otra pestaña, vuelve a ella para comprobarla. Si cerraste esa pestaña o cambiaste de sesión, pide al equipo del Club que verifique el resultado antes de volver a intentarlo.</p>
+    </section>
+  }
+  @if (mutations && !mutations.session()) {
+    <p class="notice" role="status">Inicia sesión como administradora para gestionar las promociones.</p>
+  }
+  @if (outcome) {
+    @if (outcome.kind === 'success') {
+      <div class="notice" role="status">
+        <strong>{{ outcome.message }}</strong>
+        @if (outcome.promotion; as saved) {
+          <p>Vigencia confirmada de «{{ saved.title }}»</p>
+          <p>Desde <time [attr.datetime]="saved.startsAtISO">{{ formatSchedule(saved.startsAtISO) }}</time>
+            hasta <time [attr.datetime]="saved.endsAtISO">{{ formatSchedule(saved.endsAtISO) }}</time>.</p>
+        }
+      </div>
+    } @else {
+      <p class="notice" role="alert">{{ outcome.message }}</p>
+    }
+  }
+  @if (feedback()) { <p class="notice" role="status">{{ feedback() }}</p> }
+
+  @if (mutationState; as pending) {
+    <section class="recovery" aria-labelledby="recovery-title">
+      @switch (pending.phase) {
+        @case ('sending') {
+          <h3 #recoveryHeading id="recovery-title" tabindex="-1">Solicitud en curso</h3>
+          <p role="status">{{ pending.operation.kind === 'create' ? 'Creando promoción…' : pending.operation.kind === 'update' ? 'Guardando cambios…' : 'Eliminando promoción…' }}</p>
+        }
+        @case ('retry-create') {
+          <h3 #recoveryHeading id="recovery-title" tabindex="-1">Creación pendiente de verificar</h3>
+          <p role="alert">No pudimos confirmar la creación. Reintenta la misma solicitud para comprobar el resultado sin crear otra promoción.</p>
+          @if (pending.message) { <p class="field-error" role="alert">{{ pending.message }}</p> }
+          <div class="actions"><button type="button" class="button button--primary" (click)="mutations?.retryCreate()">Reintentar creación</button></div>
+        }
+        @case ('reconcile') {
+          <h3 #recoveryHeading id="recovery-title" tabindex="-1">{{ pending.reason === 'conflict' ? 'La promoción cambió' : 'Resultado pendiente de verificar' }}</h3>
+          <p role="alert">{{ pending.reason === 'conflict'
+            ? 'La promoción cambió después de que empezaste a gestionarla. Revisa la versión actual antes de continuar.'
+            : 'No pudimos confirmar el resultado. Consulta el estado de la promoción antes de realizar otro cambio.' }}</p>
+          @if (pending.operation.kind === 'update') {
+            <p>Los valores que enviaste siguen en el formulario.</p>
+          }
+          @if (pending.message) { <p class="field-error" role="alert">{{ pending.message }}</p> }
+          @if (pending.current; as current) {
+            <div class="server-version">
+              <h4>Versión actual del servidor</h4>
+              <p><strong>{{ current.title }}</strong></p>
+              <p class="server-description">{{ current.description }}</p>
+              <p>Estado configurado · {{ current.status === 'active' ? 'Activa' : 'Inactiva' }}</p>
+              <p>Desde <time [attr.datetime]="current.startsAtISO">{{ formatSchedule(current.startsAtISO) }}</time>
+                hasta <time [attr.datetime]="current.endsAtISO">{{ formatSchedule(current.endsAtISO) }}</time>.</p>
+            </div>
+            @if (unchangedAfterUncertain(pending)) {
+              <p role="status">El servidor todavía muestra la versión anterior. Puedes volver a confirmar la misma solicitud. Para cancelar esta recuperación, pide al equipo del Club que verifique el resultado.</p>
+            }
+          } @else if (pending.current === null) {
+            <p role="status">La promoción ya no existe en el catálogo.</p>
+          }
+          <div class="actions">
+            @if (pending.current === undefined) {
+              <button type="button" class="button button--primary" [disabled]="pending.checking" (click)="mutations?.checkCurrent()">Consultar versión actual</button>
+              @if (pending.checking) { <span role="status">Consultando promoción…</span> }
+            } @else if (pending.current) {
+              <button type="button" class="button button--primary" (click)="reconcile($event)">{{ unchangedAfterUncertain(pending) ? 'Revisar otro intento' : pending.operation.kind === 'delete' ? 'Revisar para eliminar' : 'Conservar mis cambios sobre esta versión' }}</button>
+              @if (!unchangedAfterUncertain(pending)) {
+                <button type="button" class="button" (click)="dismissRecovery()">{{ pending.operation.kind === 'delete' ? 'Cancelar eliminación' : 'Descartar mis cambios' }}</button>
+              }
+            } @else {
+              <button type="button" class="button" (click)="reconcile($event)">Volver al catálogo</button>
+            }
+          </div>
+        }
+      }
+    </section>
+  }
+
+  @if (editor(); as activeEditor) {
+    <form class="editor" [formGroup]="form" (ngSubmit)="submit($event)" novalidate>
+      <h3>{{ activeEditor === 'create' ? 'Nueva promoción' : 'Editar promoción' }}</h3>
       @if (submitted() && form.invalid) {
         <div #validationSummary class="validation-summary" role="alert" tabindex="-1">
-          Revisa los campos indicados antes de crear la promoción.
-          <button type="button" (click)="titleInput.focus()">Ir al título</button>
+          Revisa los campos indicados antes de guardar la promoción.
+          <button type="button" class="button" (click)="firstInvalidField()">Ir al primer campo con error</button>
         </div>
       }
+      <fieldset [disabled]="!!mutationState || !!mutations?.blocked() || !mutations?.session()">
       <div class="fields">
-        <div><label for="promotion-title">Título</label><input #titleInput id="promotion-title" formControlName="title" [attr.aria-invalid]="form.controls.title.touched && form.controls.title.invalid" aria-describedby="title-error">
+        <div><label for="promotion-title">Título</label><input #titleInput id="promotion-title" formControlName="title" [attr.aria-invalid]="form.controls.title.touched && form.controls.title.invalid" [attr.aria-describedby]="form.controls.title.touched && form.controls.title.invalid ? 'title-error' : null">
           @if (form.controls.title.touched && form.controls.title.invalid) { <p id="title-error" class="field-error">Escribe de 1 a 100 caracteres, sin espacios al inicio ni al final.</p> }</div>
-        <div><label for="promotion-status">Estado</label><select id="promotion-status" formControlName="status" [attr.aria-invalid]="form.controls.status.touched && form.controls.status.invalid" aria-describedby="status-error"><option value="">Selecciona un estado</option><option value="active">Activa</option><option value="inactive">Inactiva</option></select>
+        <div><label for="promotion-status">Estado</label><select id="promotion-status" formControlName="status" [attr.aria-invalid]="form.controls.status.touched && form.controls.status.invalid" [attr.aria-describedby]="form.controls.status.touched && form.controls.status.invalid ? 'status-error' : 'status-hint'"><option value="">Selecciona un estado</option><option value="active">Activa</option><option value="inactive">Inactiva</option></select><p id="status-hint" class="field-hint">El estado y la vigencia determinan si puede mostrarse a las socias.</p>
           @if (form.controls.status.touched && form.controls.status.invalid) { <p id="status-error" class="field-error">Selecciona un estado.</p> }</div>
-        <div class="description"><label for="promotion-description">Descripción</label><textarea id="promotion-description" rows="4" formControlName="description" [attr.aria-invalid]="form.controls.description.touched && form.controls.description.invalid" aria-describedby="description-error"></textarea>
+        <div class="description"><label for="promotion-description">Descripción</label><textarea id="promotion-description" rows="4" formControlName="description" [attr.aria-invalid]="form.controls.description.touched && form.controls.description.invalid" [attr.aria-describedby]="form.controls.description.touched && form.controls.description.invalid ? 'description-error' : null"></textarea>
           @if (form.controls.description.touched && form.controls.description.invalid) { <p id="description-error" class="field-error">Escribe de 1 a 500 caracteres, sin espacios al inicio ni al final.</p> }</div>
-        <div><label for="promotion-start">Inicio</label><input id="promotion-start" type="datetime-local" step="60" formControlName="startsAtLocal" [attr.aria-invalid]="(form.controls.startsAtLocal.touched && form.controls.startsAtLocal.invalid) || (submitted() && form.hasError('interval'))" aria-describedby="start-error">
+        <div><label for="promotion-start">Inicio</label><input id="promotion-start" type="datetime-local" step="60" formControlName="startsAtLocal" [attr.aria-invalid]="(form.controls.startsAtLocal.touched && form.controls.startsAtLocal.invalid) || (submitted() && form.hasError('interval'))" [attr.aria-describedby]="form.controls.startsAtLocal.touched && form.controls.startsAtLocal.invalid ? 'start-error' : null">
           @if (form.controls.startsAtLocal.touched && form.controls.startsAtLocal.invalid) { <p id="start-error" class="field-error">Indica el inicio con precisión de minutos.</p> }</div>
-        <div><label for="promotion-end">Fin</label><input id="promotion-end" type="datetime-local" step="60" formControlName="endsAtLocal" [attr.aria-invalid]="(form.controls.endsAtLocal.touched && form.controls.endsAtLocal.invalid) || (submitted() && form.hasError('interval'))" aria-describedby="end-error">
+        <div><label for="promotion-end">Fin</label><input id="promotion-end" type="datetime-local" step="60" formControlName="endsAtLocal" [attr.aria-invalid]="(form.controls.endsAtLocal.touched && form.controls.endsAtLocal.invalid) || (submitted() && form.hasError('interval'))" [attr.aria-describedby]="form.controls.endsAtLocal.touched && form.controls.endsAtLocal.invalid ? 'end-error' : submitted() && form.hasError('interval') ? 'interval-error' : null">
           @if (form.controls.endsAtLocal.touched && form.controls.endsAtLocal.invalid) { <p id="end-error" class="field-error">Indica el fin con precisión de minutos.</p> }
-          @if (submitted() && form.hasError('interval')) { <p class="field-error">El fin debe ser posterior al inicio.</p> }</div>
+          @if (submitted() && form.hasError('interval')) { <p id="interval-error" class="field-error">El fin debe ser posterior al inicio.</p> }</div>
       </div>
-      <p>Horarios de Ciudad de México</p>
-      @if (createError()) { <p class="field-error" role="alert">{{ createError() }}</p> }
-      <div class="actions">
-        @if (pending() && !creating()) { <button type="button" (click)="retryCreate()">Reintentar creación</button> }
-        @if (!pending()) { <button type="submit" [disabled]="creating()">Crear promoción</button><button type="button" (click)="cancel()">Cancelar</button> }
-        @if (creating()) { <span role="status">Creando promoción…</span> }
-      </div>
+      </fieldset>
+      <p class="field-hint">Horarios de Ciudad de México · El fin marca el momento en que deja de estar vigente.</p>
+      @if (!mutationState) {
+        <div class="actions">
+          <button type="submit" class="button button--primary" [disabled]="!!mutations?.blocked() || !mutations?.session()">{{ activeEditor === 'create' ? 'Crear promoción' : 'Guardar cambios' }}</button>
+          <button type="button" class="button" (click)="cancel()">Cancelar</button>
+        </div>
+      }
     </form>
+  }
+
+  @if (mutations) {
+    <dialog #confirmationDialog class="confirmation" aria-labelledby="confirmation-title" aria-describedby="confirmation-effects" (cancel)="cancelConfirmation($event)">
+      <h3 id="confirmation-title">{{ confirmation()?.heading }}</h3>
+      <div id="confirmation-effects">
+        @if (confirmation(); as review) {
+          <p class="confirmation-subject">«{{ review.operation.baseline.title }}»</p>
+          @if (review.retry) { <p>La solicitud anterior aún podría haberse aplicado. Este intento solo puede completarse si la versión sigue siendo la misma.</p> }
+          <ul>@for (effect of review.effects; track effect) { <li>{{ effect }}</li> }</ul>
+        }
+      </div>
+      <div class="actions">
+        <button type="button" class="button" autofocus (click)="closeConfirmation(true)">Cancelar</button>
+        <button type="button" class="button" [class.button--danger]="confirmation()?.operation?.kind === 'delete'" [class.button--primary]="confirmation()?.operation?.kind !== 'delete'" (click)="confirm()">{{ confirmation()?.action }}</button>
+      </div>
+    </dialog>
   }
   @if (configured) {
     @switch (state()) {
@@ -48,7 +155,14 @@
           @for (promotion of items(); track promotion.promotionId) {
             <li class="promotion">
               <div class="promotion__content"><h3>{{ promotion.title }}</h3><p>{{ promotion.description }}</p></div>
-              <div class="promotion__details"><span class="status">{{ promotion.status === 'active' ? 'Activa' : 'Inactiva' }}</span><div><strong>Vigencia</strong><p>Desde <time [attr.datetime]="promotion.startsAtISO">{{ formatSchedule(promotion.startsAtISO) }}</time></p><p>Hasta <time [attr.datetime]="promotion.endsAtISO">{{ formatSchedule(promotion.endsAtISO) }}</time></p></div></div>
+              <div class="promotion__details"><span class="status">@if (mutations) { Estado configurado · }{{ promotion.status === 'active' ? 'Activa' : 'Inactiva' }}</span><div><strong>Vigencia</strong><p>Desde <time [attr.datetime]="promotion.startsAtISO">{{ formatSchedule(promotion.startsAtISO) }}</time></p><p>Hasta <time [attr.datetime]="promotion.endsAtISO">{{ formatSchedule(promotion.endsAtISO) }}</time></p></div>
+                @if (mutations?.session()) {
+                  <div class="row-actions">
+                    <button type="button" class="button" [disabled]="!!editor() || !!mutationState || !!mutations?.blocked()" [attr.aria-label]="'Editar ' + promotion.title" (click)="openEditor($event, promotion)">Editar</button>
+                    <button type="button" class="button button--quiet-danger" [disabled]="!!editor() || !!mutationState || !!mutations?.blocked()" [attr.aria-label]="'Eliminar ' + promotion.title" (click)="askDelete(promotion, $event)">Eliminar</button>
+                  </div>
+                }
+              </div>
             </li>
           }
         </ul>

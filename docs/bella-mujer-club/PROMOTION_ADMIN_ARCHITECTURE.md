@@ -1,6 +1,6 @@
 # Phase 7A configurable promotion administration architecture
 
-**Status: Phase 7A authority; 7A4c1 current.** 7A0 architecture, 7A1a persistence foundation, 7A1b reconciliation/capacity initialization, and 7A2 protected admin read API are complete; 7A2 is merged, deployed, production-validated, and closed. 7A3a and 7A3b are complete; 7A3c is merged, deployed, production-validated, and closed, so 7A3 is closed. 7A4a is closed. 7A4b is merged, deployed, production-validated, and closed. 7A4c1 adds gated creation; 7A4 remains open. 7A5 still owns reconciliation and mutation-route enablement after successful reconciliation. This document builds on, and does not replace, [PROMOTIONS_ARCHITECTURE.md](./PROMOTIONS_ARCHITECTURE.md). That Phase 6 authority remains canonical for the promotion row, member read, active-selection semantics, 100-row catalog, and member-facing contract. This document extends it with administrator readers and writers.
+**Status: Phase 7A authority. Phase 7A4c2 is in visual acceptance.** 7A0 architecture, 7A1a persistence foundation, 7A1b reconciliation/capacity initialization, and 7A2 protected admin read API are complete; 7A2 is merged, deployed, production-validated, and closed. 7A3a and 7A3b are complete; 7A3c is merged, deployed, production-validated, and closed, so 7A3 is closed. 7A4a is closed. 7A4b is merged, deployed, production-validated, and closed. 7A4c1 is merged, deployed, production-validated, and closed. 7A4c2 implements the gated mutation workspace and awaits human visual acceptance and exact-HEAD review. 7A4 remains open. 7A5 still owns reconciliation and mutation-route enablement after successful reconciliation. This document builds on, and does not replace, [PROMOTIONS_ARCHITECTURE.md](./PROMOTIONS_ARCHITECTURE.md). That Phase 6 authority remains canonical for the promotion row, member read, active-selection semantics, 100-row catalog, and member-facing contract. This document extends it with administrator readers and writers.
 
 ## Phase boundary
 
@@ -118,10 +118,10 @@ An interrupted reconciliation is safely rerunnable. It must not blindly overwrit
 
 ## Lifecycle policy
 
-- **Create:** the server generates a lowercase UUID v4 and controls canonical timestamps. The administrator supplies content, status, and interval. The administrator UI should default a new draft to `inactive`; this is an architecture recommendation, not a hidden backend default.
+- **Create.** The server generates a lowercase UUID v4 and controls canonical timestamps. The administrator supplies content, explicitly selects the status, and enters the interval.
 - **Edit:** preserve `promotionId` and `createdAtISO`; set a server-controlled `updatedAtISO`. Active promotions may be edited. A stale editor cannot silently overwrite a newer change.
 - **Activate/deactivate:** use canonical `status` (`active` or `inactive`); no extra lifecycle record is stored on the promotion.
-- **Schedule:** an `active` promotion with a future start becomes member-visible automatically at its start. No scheduler is needed.
+- **Schedule.** An `active` promotion with a future start becomes eligible at its start. The member reader selects one eligible promotion using the canonical sort and tie-break rules. No scheduler is needed.
 - **Expiry:** natural consequence of the member read's `now >= endsAtISO` exclusive end. Expiry performs no mutation.
 - **Delete:** hard-delete the canonical item and retain a safe before-image in immutable audit. Do not add an `archived` state: the current strict reader would reject it, and no current product need justifies it.
 
@@ -229,23 +229,48 @@ The completed analysis left overall uncertainty **MEDIUM**. Keep implementation 
 | **7A2 — protected admin read API** | List/detail and IAM; no mutation. |
 | **7A3 — admin mutation API** | 7A3a local-time/DTO foundation and 7A3b handler are complete. 7A3c provisions dormant writer infrastructure and DELETE CORS without routes or integration. 7A3 is merged, deployed, production-validated, and closed. |
 | **7A4a — administrator promotion API client** | Frontend TypeScript contracts and validated client methods only; closed. |
-| **7A4c1 — gated creation** | Compile-time capability guards create UX; production capability remains false. Only 7A5 may enable it after successful reconciliation and mutation-route enablement. |
+| **7A4b — read-only catalog** | Merged, production-validated, and closed. The read-only UI is the baseline when mutations are disabled. |
+| **7A4c1 — gated creation** | Merged through PR #125. GitHub Pages deployment #100 and the owner-confirmed production smoke passed on 2026-11-30. Promotions loaded and rendered the catalog or empty state, Nueva promoción was absent, and production mutations were disabled. Operationally closed. |
+| **7A4c2 — gated mutation workspace** | Integrated create, edit, schedule, activation/deactivation, delete, confirmation, concurrency, and recovery UX. Implemented and exercised against isolated fixtures. Draft visual acceptance and exact-HEAD review remain pending. |
 | **7A4 — administrator UI** | Use relevant frontend skills; list/create/edit/status/schedule/delete; conflict/reload UX; server-confirmed effective local interval. |
 | **7A5 — reconciliation and writer enablement** | Production reconciliation, mutation-route enablement only after successful reconciliation, production validation, and retained evidence. |
 
 Do not combine 7A1a and 7A1b into one large implementation PR unless repository coupling demonstrates that separation is impossible.
 
+## Confirmed promotion interaction policy
+
+The project owner confirmed this policy for Phase 7A4c2 on 2026-11-30.
+
+- Save content and schedule edits directly while the promotion stays inactive.
+- Confirm edits to active promotions, including schedule changes. Explain the potential effect on member-facing content or visibility.
+- Confirm activation and deactivation. Combine status, content, and schedule effects in a single confirmation.
+- Confirm permanent deletion by title. State that it is irreversible and focus the safe cancellation action first.
+- Require an explicit status selection for creation. Configured status and the validity window establish eligibility. The existing member reader decides which eligible promotion appears.
+
+## Gated workspace and recovery
+
+Both production and default local builds keep promotion mutations disabled. The existing Cognito boundary and administrator API client own authentication, wire contracts, and response validation. The enabled workspace was tested against a local fixture API. The browser safeguard can only restrict writes. Only Phase 7A5 may enable real mutations after reconciliation.
+
+The editor uses the exact server DTO that opened it as the concurrency baseline. Content-only edits leave canonical timestamps intact. Changed schedules send both studio-local endpoints and the server converts them. PATCH and DELETE use the original server token. PATCH no-ops make no request. Confirmed writes trigger an authoritative catalog refresh. A valid mutation response supplies the effective schedule even if the subsequent refresh fails.
+
+After a conflict, a fresh detail read lets the administrator compare the submitted draft with the current version. Explicitly accepting that version rebases the submitted fields only. A subsequent save or destructive confirmation can issue a new request. A missing row refreshes the catalog. A network failure, timeout, server error, or invalid success envelope puts the write into recovery. A detail read can establish the current row or its absence. The UI does not attribute a write to an ambiguous request on that evidence alone. If the original revision still exists, reserve the pending write and allow only a deliberately confirmed retry at the same revision, or operator recovery. The existing conditional write protects against both same-revision requests committing.
+
+### Creation ownership and recovery
+
+- The application-level mutation service owns the frozen request and the original idempotency key in memory. Club section navigation, leaving Club within the app, and returning preserve the pending request or its recovery state. Duplicate submits and competing writes are blocked. A retry sends that exact request and key, including after an uncertain transport response.
+- The service binds operations to an opaque in-memory administrator session identity. The API checks that identity after token acquisition and before dispatch. Logout initiation, expiry, and token or identity changes invalidate the owner. The application discards the draft, key, and late responses. A different administrator or session cannot inherit or replay an attempt.
+- Before sending any write, a Web Lock serializes claims across same-origin tabs and browser storage records only an independent random marker under `bella-mujer.promotion-write-fence.v1`. The marker contains no key, promotion data, administrator identity, or credentials. Browser or storage support failures prevent writes. Definitive results clear an owned marker. Conflict and uncertain recovery clear it only after reconciliation or a subsequent definitive result.
+- Reload, tab closure, a crash, or leaving the document can lose the in-memory attempt. The marker then blocks new writes and carries no replayable state into another tab or session. Browser storage eviction, clearing site data, or switching browser profiles or devices bypasses this browser-local protection. The client does not rely on unload events.
+
+### Operator recovery before any new logical attempt
+
+If the originating tab and session still own the pending attempt, use **Reintentar creación** for the exact replay. For PATCH or DELETE follow the detail-read recovery in that tab. If the tab or session was lost, stop any attempt to submit the same promotion from another device or profile. Retain the browser marker and contact the authorized Club operator with the time window and the promotion title through the approved private channel. The operator must quiesce promotion writers and verify the authoritative catalog and relevant audit evidence, including any accepted write still in flight. A title match or an empty catalog alone is insufficient. Once the operator has determined the outcome and recorded the safe disposition, remove only the affected browser marker, reload the browser page, and load the catalog before any new attempt. If the outcome cannot be established, keep the marker and escalate within the 7A5 operations process. Finalize and exercise this procedure before authorizing the 7A5 writer gate. No audit-reading UI or change in audit access is part of this phase.
+
 ## Open product decisions
 
-Keep these explicit gates; recommendations are not confirmed product decisions:
-
-- active-edit confirmation UX;
-- delete confirmation UX;
-- audit retention duration;
-- who may inspect audit history; and
-- production smoke window.
-
-The UI recommendation to default a new draft to inactive is not an approved hidden backend default.
+- Audit retention duration.
+- Who may inspect audit history.
+- Production smoke window.
 
 ## Rewards excluded
 
