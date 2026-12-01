@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { createHash } from 'node:crypto';
+import { ClubPromotion, PromotionAuditEntry, PromotionCreateIdempotency } from '../src/club/club-model';
+import { CreatePromotionOutcomeInput, DeletePromotionOutcomeInput, UpdatePromotionOutcomeInput } from '../src/club/club-persistence';
 import { createAdminClubPromotionMutationsHandler } from '../src/handlers/admin-club-promotion-mutations';
 
 const id = '11111111-1111-4111-8111-111111111111';
@@ -93,4 +95,64 @@ describe('promotion mutation handler', () => {
     const s = setup(); s.uuid.mockReset().mockReturnValue('NOT-A-UUID'); const log = vi.spyOn(console, 'error').mockImplementation(() => undefined); expect((await s.handler(event('POST'))).statusCode).toBe(500); expect(s.persistence.createPromotionOutcome).not.toHaveBeenCalled(); log.mockRestore();
   });
 
+});
+
+describe('operator recovery rehearsal with isolated transactions', () => {
+  it('uses durable transaction evidence after an accepted creation finishes past the browser timeout', async () => {
+    const { handler, persistence } = setup();
+    let finish!: () => void;
+    const drain = new Promise<void>((resolve) => { finish = resolve; });
+    let creation: PromotionCreateIdempotency | undefined;
+    const audit: PromotionAuditEntry[] = [];
+    const catalog: ClubPromotion[] = [];
+    persistence.createPromotionOutcome.mockImplementation(async (input: CreatePromotionOutcomeInput) => {
+      await drain;
+      creation = input.idempotency;
+      audit.push(input.audit);
+      catalog.push(input.promotion);
+    });
+    persistence.getPromotionCreateIdempotency.mockImplementation(async () => creation);
+    const accepted = handler(event('POST'));
+    await vi.waitFor(() => expect(persistence.createPromotionOutcome).toHaveBeenCalledOnce());
+
+    // A lost tab could observe an empty catalog and no record while the accepted request is still running.
+    expect(catalog).toEqual([]);
+    expect(audit).toEqual([]);
+    expect(creation).toBeUndefined();
+    finish();
+    expect((await accepted).statusCode).toBe(201);
+
+    expect(creation).toMatchObject({ promotionId: id, keyHash: createHash('sha256').update('opaque key').digest('hex') });
+    expect(audit).toEqual([expect.objectContaining({ operation: 'CREATE', requestId: 'request-id',
+      promotionId: id, afterPromotion: catalog[0] })]);
+    // The still-owning session can replay exactly. A lost session uses the correlated durable records.
+    expect(parsed(await handler(event('POST')))).toMatchObject({ replayed: true });
+    expect(persistence.createPromotionOutcome).toHaveBeenCalledOnce();
+  });
+
+  it.each(['PATCH', 'DELETE'] as const)('requires exact request and revision evidence for ambiguous %s', async (method) => {
+    const { handler, persistence } = setup();
+    let row: ClubPromotion | undefined = promotion;
+    const audit: PromotionAuditEntry[] = [];
+    persistence.getPromotion.mockImplementation(async () => row);
+    persistence.updatePromotionOutcome.mockImplementation(async (input: UpdatePromotionOutcomeInput) => {
+      row = input.afterPromotion;
+      audit.push(input.audit);
+    });
+    persistence.deletePromotionOutcome.mockImplementation(async (input: DeletePromotionOutcomeInput) => {
+      row = undefined;
+      audit.push(input.audit);
+    });
+    const body = method === 'PATCH' ? { ...token, title: 'Nueva' } : token;
+    // Fixture discards the original successful response, modeling a closed or disconnected browser.
+    await handler(event(method, body));
+    const current = await persistence.getPromotion('studio', id);
+    expect(current).toEqual(method === 'PATCH' ? { ...promotion, title: 'Nueva', updatedAtISO: '2026-11-21T00:00:00.001Z' } : undefined);
+    const match = (requestId: string) => audit.find((entry) => entry.requestId === requestId &&
+      entry.promotionId === id && entry.beforePromotion?.updatedAtISO === token.expectedUpdatedAtISO);
+    expect(match('unrelated-request')).toBeUndefined();
+    expect(match('request-id')).toMatchObject({ operation: method === 'PATCH' ? 'UPDATE' : 'DELETE' });
+    expect((await handler(event(method, body))).statusCode).toBe(method === 'PATCH' ? 409 : 404);
+    expect(audit).toHaveLength(1);
+  });
 });

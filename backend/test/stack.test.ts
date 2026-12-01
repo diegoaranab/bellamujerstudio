@@ -13,6 +13,12 @@ const synthesizeTemplate = (context?: Record<string, unknown>) => {
 describe('BellaMujerApiStack', () => {
   const template = synthesizeTemplate();
 
+  it.each([true, false, '', 'true', 'Enabled', null, {}])('rejects invalid writer route context %j', (value) => {
+    expect(() => synthesizeTemplate({ promotionWriterRoutes: value })).toThrow(
+      'promotionWriterRoutes must be enabled or disabled'
+    );
+  });
+
   it('defines gift-card DynamoDB table with on-demand billing', () => {
     template.resourceCountIs('AWS::DynamoDB::Table', 3);
     template.hasResourceProperties('AWS::DynamoDB::Table', {

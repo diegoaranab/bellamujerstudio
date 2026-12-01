@@ -1,6 +1,6 @@
 # Phase 7A configurable promotion administration architecture
 
-**Status: Phase 7A authority. Phase 7A4c2 is in visual acceptance.** 7A0 architecture, 7A1a persistence foundation, 7A1b reconciliation/capacity initialization, and 7A2 protected admin read API are complete; 7A2 is merged, deployed, production-validated, and closed. 7A3a and 7A3b are complete; 7A3c is merged, deployed, production-validated, and closed, so 7A3 is closed. 7A4a is closed. 7A4b is merged, deployed, production-validated, and closed. 7A4c1 is merged, deployed, production-validated, and closed. 7A4c2 implements the gated mutation workspace and awaits human visual acceptance and exact-HEAD review. 7A4 remains open. 7A5 still owns reconciliation and mutation-route enablement after successful reconciliation. This document builds on, and does not replace, [PROMOTIONS_ARCHITECTURE.md](./PROMOTIONS_ARCHITECTURE.md). That Phase 6 authority remains canonical for the promotion row, member read, active-selection semantics, 100-row catalog, and member-facing contract. This document extends it with administrator readers and writers.
+**Status: Phase 7A authority. Phase 7A4 is closed and Phase 7A5a is in progress.** 7A0 architecture, 7A1a persistence foundation, 7A1b reconciliation/capacity initialization, and 7A2 protected admin read API are complete; 7A2 is merged, deployed, production-validated, and closed. 7A3a and 7A3b are complete; 7A3c is merged, deployed, production-validated, and closed, so 7A3 is closed. 7A4a is closed. 7A4b is merged, deployed, production-validated, and closed. 7A4c1 is merged, deployed, production-validated, and closed. 7A4c2 delivered the accepted gated mutation workspace and closed Phase 7A4 after production validation. 7A5a owns production reconciliation, operator recovery, controlled backend writer-route enablement, and backend validation. 7A5b owns frontend production activation. This document builds on, and does not replace, [PROMOTIONS_ARCHITECTURE.md](./PROMOTIONS_ARCHITECTURE.md). That Phase 6 authority remains canonical for the promotion row, member read, active-selection semantics, 100-row catalog, and member-facing contract. This document extends it with administrator readers and writers.
 
 ## Phase boundary
 
@@ -104,7 +104,7 @@ An update transaction includes the conditional canonical mutation and immutable 
 
 ## Reconciliation and writer enablement gate
 
-Before enabling any permanent writer, freeze every promotion write path, including temporary or manual operational writes. With the freeze held:
+Before enabling any permanent writer, establish and verify the distributed writer freeze and drain in the [writer operations runbook](./PROMOTION_WRITER_OPERATIONS.md). With the freeze held:
 
 1. strongly query the complete canonical promotion prefix;
 2. follow every DynamoDB page and validate every row against the strict canonical model;
@@ -112,7 +112,8 @@ Before enabling any permanent writer, freeze every promotion write path, includi
 4. reject malformed data and preserve the evidence for investigation;
 5. if `CAPACITY` is absent, initialize it conditionally with the verified count and `READY` state;
 6. if it exists, compare it with a fresh canonical count and fail closed on mismatch;
-7. enable writers only after successful verification.
+7. strongly reread capacity and run a fresh complete canonical count under the same freeze;
+8. enable writers only after successful verification and the recovery gate.
 
 An interrupted reconciliation is safely rerunnable. It must not blindly overwrite capacity, truncate the catalog, or repair the count automatically from a live request. The current production evidence of zero promotion rows after Phase 6E validation cleanup is not a permanent invariant.
 
@@ -182,7 +183,7 @@ All routes reuse the existing administrator Cognito boundary, derive studio serv
 - **Admin readers:** only the promotion read access they require.
 - **Admin writers:** only the `ClubTable` actions required for canonical promotion items, capacity, create-idempotency, and audit records.
 
-Phase 7A3c provisions the mutation handler as a separate dormant writer Lambda, with transaction-scoped item permissions restricted by promotion partition keys, and adds `DELETE` to API CORS. It creates no mutation routes or API Gateway integration, so no production write path exists. Phase 7A5 owns mutation-route enablement, and may enable it only after successful reconciliation.
+Phase 7A3c provisions the mutation handler as a separate dormant writer Lambda, with transaction-scoped item permissions restricted by promotion partition keys, and adds `DELETE` to API CORS. The deployed 7A3c design had no API Gateway mutation routes or writer integration. The [writer operations runbook](./PROMOTION_WRITER_OPERATIONS.md) requires live verification of direct Lambda and manual DynamoDB write paths. The 7A5a CDK context enables the existing writer for only `POST /admin/club/promotions`, `PATCH /admin/club/promotions/{promotionId}`, and `DELETE /admin/club/promotions/{promotionId}` behind the existing Cognito JWT and `openid` scope. Each route has a method- and path-scoped invoke grant. Activation requires successful reconciliation and a completed production recovery gate.
 
 Do not grant promotion handlers access to `ClubAccessTable`, member credential/session secrets, Gift Cards, or unrelated loyalty mutations. Verify IAM in synth/tests and later against the target AWS environment.
 
@@ -231,9 +232,10 @@ The completed analysis left overall uncertainty **MEDIUM**. Keep implementation 
 | **7A4a — administrator promotion API client** | Frontend TypeScript contracts and validated client methods only; closed. |
 | **7A4b — read-only catalog** | Merged, production-validated, and closed. The read-only UI is the baseline when mutations are disabled. |
 | **7A4c1 — gated creation** | Merged through PR #125. GitHub Pages deployment #100 and the owner-confirmed production smoke passed on 2026-11-30. Promotions loaded and rendered the catalog or empty state, Nueva promoción was absent, and production mutations were disabled. Operationally closed. |
-| **7A4c2 — gated mutation workspace** | Integrated create, edit, schedule, activation/deactivation, delete, confirmation, concurrency, and recovery UX. Implemented and exercised against isolated fixtures. Draft visual acceptance and exact-HEAD review remain pending. |
-| **7A4 — administrator UI** | Use relevant frontend skills; list/create/edit/status/schedule/delete; conflict/reload UX; server-confirmed effective local interval. |
-| **7A5 — reconciliation and writer enablement** | Production reconciliation, mutation-route enablement only after successful reconciliation, production validation, and retained evidence. |
+| **7A4c2 — gated mutation workspace** | Operationally closed. [PR #126](https://github.com/diegoaranab/bellamujerstudio/pull/126) delivered the accepted workspace with its P1 corrected and independently reviewed. [PR #127](https://github.com/diegoaranab/bellamujerstudio/pull/127) synchronized two E2E assertions. |
+| **7A4 — administrator UI** | Operationally closed after [GitHub Pages deployment #102](https://github.com/diegoaranab/bellamujerstudio/actions/runs/46660246101) at `fdc291e4680e9da61ec0a1e669d0f8b89b4bed58`. The owner confirmed on 2026-12-01 that Promotions loaded, the catalog or empty state rendered, Nueva promoción, Editar, and Eliminar were absent, and Clientas, Inicio, and Promociones navigation worked. |
+| **7A5a — protected backend writer** | In progress. Production reconciliation, operator recovery, protected mutation routes, backend smoke, and retained evidence. |
+| **7A5b — frontend activation** | Pending 7A5a production validation. Owns enabling the production frontend capability. |
 
 Do not combine 7A1a and 7A1b into one large implementation PR unless repository coupling demonstrates that separation is impossible.
 
@@ -249,7 +251,7 @@ The project owner confirmed this policy for Phase 7A4c2 on 2026-11-30.
 
 ## Gated workspace and recovery
 
-Both production and default local builds keep promotion mutations disabled. The existing Cognito boundary and administrator API client own authentication, wire contracts, and response validation. The enabled workspace was tested against a local fixture API. The browser safeguard can only restrict writes. Only Phase 7A5 may enable real mutations after reconciliation.
+Both production and default local builds keep promotion mutations disabled. The existing Cognito boundary and administrator API client own authentication, wire contracts, and response validation. The enabled workspace was tested against a local fixture API. The browser safeguard can only restrict writes within a profile. Phase 7A5a owns backend enablement after reconciliation. Phase 7A5b owns frontend activation after backend production validation.
 
 The editor uses the exact server DTO that opened it as the concurrency baseline. Content-only edits leave canonical timestamps intact. Changed schedules send both studio-local endpoints and the server converts them. PATCH and DELETE use the original server token. PATCH no-ops make no request. Confirmed writes trigger an authoritative catalog refresh. A valid mutation response supplies the effective schedule even if the subsequent refresh fails.
 
@@ -264,7 +266,7 @@ After a conflict, a fresh detail read lets the administrator compare the submitt
 
 ### Operator recovery before any new logical attempt
 
-If the originating tab and session still own the pending attempt, use **Reintentar creación** for the exact replay. For PATCH or DELETE follow the detail-read recovery in that tab. If the tab or session was lost, stop any attempt to submit the same promotion from another device or profile. Retain the browser marker and contact the authorized Club operator with the time window and the promotion title through the approved private channel. The operator must quiesce promotion writers and verify the authoritative catalog and relevant audit evidence, including any accepted write still in flight. A title match or an empty catalog alone is insufficient. Once the operator has determined the outcome and recorded the safe disposition, remove only the affected browser marker, reload the browser page, and load the catalog before any new attempt. If the outcome cannot be established, keep the marker and escalate within the 7A5 operations process. Finalize and exercise this procedure before authorizing the 7A5 writer gate. No audit-reading UI or change in audit access is part of this phase.
+Follow the [writer operations runbook](./PROMOTION_WRITER_OPERATIONS.md#recovery-and-safe-marker-release) for the original session, lost session, and cross-device recovery. The operator verifies accepted writes have drained and correlates authoritative audit and canonical evidence. Inconclusive outcomes retain the marker and suspend new attempts. Production audit inspection uses the existing authorized operator identity.
 
 ## Open product decisions
 
