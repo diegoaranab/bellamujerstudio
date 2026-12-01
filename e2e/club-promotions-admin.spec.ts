@@ -513,6 +513,7 @@ for (const method of ['PATCH', 'DELETE'] as const) {
       await page.getByRole('button', { name: 'Eliminar ' + promotion.title }).click();
       await page.getByRole('dialog').getByRole('button', { name: 'Eliminar promoción' }).click();
     }
+    await expect(page.getByRole('heading', { name: 'Resultado pendiente de verificar' })).toBeVisible();
     const marker = await page.evaluate(key => localStorage.getItem(key), unresolvedMarker);
     expect(marker).toBeTruthy();
     await page.getByRole('button', { name: 'Consultar versión actual' }).click();
