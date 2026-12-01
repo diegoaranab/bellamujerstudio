@@ -277,7 +277,7 @@ Member screens should emphasize progress, clarity, and beauty-oriented polish ra
 
 ## Phase 7 — Promotions and rewards
 
-**IN PROGRESS — Phase 7A4c2.** Phase 6 and Phase 6E are closed. 7A0, 7A1a, and 7A1b are complete; 7A2 is merged, deployed, production-validated, and closed. 7A3a and 7A3b are complete; 7A3c is merged, deployed, production-validated, and closed, so 7A3 is closed. 7A4a is closed. 7A4b is merged, deployed, production-validated, and closed. 7A4c1 is merged, deployed, production-validated, and closed. 7A4c2 is implemented under the gate and awaits human visual acceptance and exact-HEAD review. 7A4 remains open. 7A5 still owns reconciliation and mutation-route enablement after successful reconciliation. The technical authority is [PROMOTION_ADMIN_ARCHITECTURE.md](./PROMOTION_ADMIN_ARCHITECTURE.md), which preserves the delivered Phase 6 member reader and canonical promotion row.
+**IN PROGRESS — Phase 7A5a.** Phases 6 and 6E and slices 7A0 through 7A4 are closed. 7A5a owns production reconciliation, operator recovery, protected backend writers, and backend production validation. 7A5b owns frontend production capability activation after successful 7A5a production validation. The technical authority is [PROMOTION_ADMIN_ARCHITECTURE.md](./PROMOTION_ADMIN_ARCHITECTURE.md).
 
 Promotion administration is decomposed into these gates:
 
@@ -293,14 +293,17 @@ Promotion administration is decomposed into these gates:
 7A4a administrator promotion API client — CLOSED
 7A4b read-only administrator promotion catalog — MERGED / DEPLOYED / PRODUCTION-VALIDATED / CLOSED
 7A4c1 gated promotion creation UX — MERGED / DEPLOYED / PRODUCTION-VALIDATED / CLOSED
-7A4c2 gated promotion administration UX — IMPLEMENTED / HUMAN VISUAL ACCEPTANCE PENDING
-7A4 administrator UI — NOT YET CLOSED
-7A5 reconciliation, mutation-route enablement only after successful reconciliation, production validation, and retained evidence — NOT STARTED
+7A4c2 gated promotion administration UX — MERGED / DEPLOYED / PRODUCTION-VALIDATED / CLOSED
+7A4 administrator UI — CLOSED
+7A5a production reconciliation, recovery, backend writer routes and validation — IN PROGRESS
+7A5b production frontend capability — PENDING 7A5a PRODUCTION VALIDATION
 ```
 
 The project owner confirmed the Phase 7A4c1 production smoke on 2026-11-30 after [PR #125](https://github.com/diegoaranab/bellamujerstudio/pull/125) and GitHub Pages deployment #100. Promotions loaded and rendered the catalog or empty state, Nueva promoción was absent, and production mutations were disabled.
 
-Phase 7A4c2 delivers the integrated editor, confirmation policy, concurrency, and recovery described in the [promotion administration architecture](./PROMOTION_ADMIN_ARCHITECTURE.md). Isolated fixtures exercise write flows. The required human visual gate covers the [browser evidence](./evidence/phase-7a4c2-browser.zip). After visual acceptance, verify PR HEAD, mark the draft ready, look for an existing review at that HEAD, and request one only if needed. Recheck review coverage after any HEAD change. 7A5 retains production reconciliation, writer-route enablement, and production activation.
+[PR #126](https://github.com/diegoaranab/bellamujerstudio/pull/126) delivered the accepted Phase 7A4c2 workspace. Its P1 was corrected and independently reviewed. [PR #127](https://github.com/diegoaranab/bellamujerstudio/pull/127) stabilized two E2E synchronization tests with test-only changes. The owner confirmed production smoke PASS on 2026-12-01 for [GitHub Pages deployment #102](https://github.com/diegoaranab/bellamujerstudio/actions/runs/46660246101) at `fdc291e4680e9da61ec0a1e669d0f8b89b4bed58`. Promotions loaded and rendered the catalog or empty state. Nueva promoción, Editar, and Eliminar were absent. Navigation between Clientas, Inicio, and Promociones worked.
+
+7A5a uses the [promotion writer operations runbook](./PROMOTION_WRITER_OPERATIONS.md) for target verification, freeze and drain, reconciliation, recovery, controlled route activation, smoke, and rollback. Production completion requires recorded live reconciliation, backend deployment and smoke evidence.
 
 Rewards remain separate from Phase 7A and blocked on explicit economic approval. Reward stamp threshold, monetary amount, complementary-service economics, redemption economics, and referral reward are **NOT APPROVED**. Historical `$80` and `$120` examples are not requirements. No RewardDefinition or redemption implementation is included in Phase 7A. If later approved, validate rewards against the `$120 MXN/hour` average Club profitability reference, which is not a guaranteed per-appointment minimum.
 
@@ -359,4 +362,4 @@ Every implementation phase should preserve these confirmed properties:
 
 Decisions still classified **OPEN TECHNICAL DECISION** become confirmed architecture only through the relevant implementation/security review. The member-access security architecture is already selected in Phase 5A. Configurable business values must remain data/configuration rather than hidden constants.
 
-Promotion mutation UX is guarded by a compile-time capability. Production remains false; only 7A5 may enable it after successful reconciliation and mutation-route enablement.
+Promotion mutation UX is guarded by a compile-time capability. Production and default local remain false during 7A5a. Only 7A5b may enable production after successful 7A5a validation.

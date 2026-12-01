@@ -526,7 +526,7 @@ describe('Club infrastructure', () => {
     }]);
   });
 
-  it('creates one dormant, transaction-scoped promotion writer with no API exposure', () => {
+  it('keeps writer IAM transaction-scoped and defaults to no API exposure', () => {
     const clubLogicalId = template.findOutputs('ClubTableName').ClubTableName.Value.Ref as string;
     const accessLogicalId = template.findOutputs('ClubAccessTableName')
       .ClubAccessTableName.Value.Ref as string;
@@ -614,5 +614,58 @@ describe('Club infrastructure', () => {
     const permissions = Object.values(template.findResources('AWS::Lambda::Permission'));
     expect(permissions.filter((permission) => JSON.stringify(permission.Properties.FunctionName)
       .includes(writerLogicalId))).toEqual([]);
+  });
+
+  it('enables only three admin JWT writer routes and method-scoped invoke permissions', { timeout: 30_000 }, () => {
+    const enabled = Template.fromStack(new BellaMujerApiStack(new cdk.App({
+      context: { promotionWriterRoutes: 'enabled' }
+    }), 'ClubInfrastructureTest'));
+    const baseline = template.toJSON();
+    const changed = enabled.toJSON();
+    const addedIds = Object.keys(changed.Resources).filter((id) => !(id in baseline.Resources));
+    expect({ ...changed, Resources: Object.fromEntries(Object.entries(changed.Resources).filter(
+      ([id]) => id in baseline.Resources
+    )) }).toEqual(baseline);
+
+    const [adminAuthorizerId] = Object.entries(enabled.findResources('AWS::ApiGatewayV2::Authorizer'))
+      .find(([, resource]) => resource.Properties.AuthorizerType === 'JWT')!;
+    const [writerId] = Object.entries(enabled.findResources('AWS::Lambda::Function'))
+      .find(([, resource]) => resource.Properties.Description ===
+        'Mutates Club promotions for authenticated administrators')!;
+    const [apiId] = Object.keys(enabled.findResources('AWS::ApiGatewayV2::Api'));
+    const added = addedIds.map((id) => changed.Resources[id]);
+    const routes = added.filter((resource) => resource.Type === 'AWS::ApiGatewayV2::Route');
+    expect(routes.map((resource) => resource.Properties.RouteKey).sort()).toEqual([
+      'DELETE /admin/club/promotions/{promotionId}',
+      'PATCH /admin/club/promotions/{promotionId}',
+      'POST /admin/club/promotions'
+    ]);
+
+    const integrationIds = new Set<string>();
+    for (const route of routes) {
+      const { RouteKey, Target } = route.Properties;
+      const [method, path] = RouteKey.split(' ');
+      const integrationId = Target['Fn::Join'][1][1].Ref;
+      integrationIds.add(integrationId);
+      expect(route.Properties).toMatchObject({ ApiId: { Ref: apiId }, AuthorizationType: 'JWT',
+        AuthorizerId: { Ref: adminAuthorizerId }, AuthorizationScopes: ['openid'] });
+      expect(changed.Resources[integrationId]).toMatchObject({ Type: 'AWS::ApiGatewayV2::Integration', Properties: {
+        ApiId: { Ref: apiId }, IntegrationType: 'AWS_PROXY', PayloadFormatVersion: '2.0',
+        IntegrationUri: { 'Fn::GetAtt': [writerId, 'Arn'] }
+      } });
+
+      const routeScope = `/*/${method}${path.replace('{promotionId}', '*')}`;
+      const grants = added.filter((resource) =>
+        resource.Type === 'AWS::Lambda::Permission' &&
+        resource.Properties.SourceArn?.['Fn::Join']?.[1].includes(routeScope));
+      expect(grants).toEqual([expect.objectContaining({ Properties: {
+        Action: 'lambda:InvokeFunction', FunctionName: { 'Fn::GetAtt': [writerId, 'Arn'] },
+        Principal: 'apigateway.amazonaws.com', SourceArn: { 'Fn::Join': ['', expect.arrayContaining([
+          { Ref: apiId }, routeScope
+        ])] }
+      } })]);
+    }
+    expect(added).toHaveLength(6 + integrationIds.size);
+    for (const integrationId of integrationIds) expect(addedIds).toContain(integrationId);
   });
 });
