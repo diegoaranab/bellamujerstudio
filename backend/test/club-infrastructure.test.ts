@@ -616,6 +616,22 @@ describe('Club infrastructure', () => {
       .includes(writerLogicalId))).toEqual([]);
   });
 
+  it('keeps explicit disablement identical to the dormant default', { timeout: 30_000 }, () => {
+    const disabled = Template.fromStack(new BellaMujerApiStack(new cdk.App({
+      context: { promotionWriterRoutes: 'disabled' }
+    }), 'ClubInfrastructureTest'));
+    expect(disabled.toJSON()).toEqual(template.toJSON());
+
+    // The temporary freeze denies these APIs table-wide. A new caller requires review.
+    const table = template.findOutputs('ClubTableName').ClubTableName.Value.Ref;
+    const clubGrants = Object.values(template.findResources('AWS::IAM::Policy'))
+      .flatMap((policy) => policy.Properties.PolicyDocument.Statement)
+      .filter((statement) => statement.Effect === 'Allow' && JSON.stringify(statement.Resource).includes(table));
+    const actions = new Set(clubGrants.flatMap((statement) => [statement.Action].flat()));
+    expect([...actions].sort()).toEqual(['dynamodb:DeleteItem', 'dynamodb:GetItem', 'dynamodb:PutItem',
+      'dynamodb:Query', 'dynamodb:UpdateItem']);
+  });
+
   it('enables only three admin JWT writer routes and method-scoped invoke permissions', { timeout: 30_000 }, () => {
     const enabled = Template.fromStack(new BellaMujerApiStack(new cdk.App({
       context: { promotionWriterRoutes: 'enabled' }
@@ -665,7 +681,8 @@ describe('Club infrastructure', () => {
         ])] }
       } })]);
     }
-    expect(added).toHaveLength(6 + integrationIds.size);
+    expect(integrationIds.size).toBe(1);
+    expect(added).toHaveLength(7);
     for (const integrationId of integrationIds) expect(addedIds).toContain(integrationId);
   });
 });

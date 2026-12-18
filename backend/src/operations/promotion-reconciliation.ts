@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
-import { promotionAuditKey, promotionCreateIdempotencyKey, promotionPartitionKey } from '../club/club-keys';
+import { readFileSync } from 'node:fs';
 import { PromotionCapacity } from '../club/club-model';
-import { promotionCapacityToDynamoItem } from '../club/club-persistence';
+import { promotionFreezePolicy, ReconciliationError, tableArnPattern } from './promotion-freeze';
 import { PromotionCapacityReconciliationDependencies, reconcilePromotionCapacity } from '../club/promotion-capacity-reconciliation';
 
 export interface ReconciliationTarget {
@@ -20,16 +20,77 @@ export interface ReconciliationOptions {
   freezeRevision: string;
   drainedAtISO: string;
   change: string;
+  drain: DrainRecord;
 }
 
-export class ReconciliationError extends Error {}
+interface DrainRecord {
+  change: string;
+  stackArn: string;
+  tableArn: string;
+  tableId: string;
+  writerArn: string;
+  writerRevision: string;
+  operatorUserId: string;
+  previousConcurrency: 'unreserved' | number;
+  priorPolicy: unknown;
+  priorPolicyRevision: string;
+  freezeRevision: string;
+  cutoffISO: string;
+  maxWriterTimeoutSeconds: number;
+  asyncQueue: 'none' | 'expired';
+  drainedAtISO: string;
+  expiresAtISO: string;
+  scopeApprovalRef: string;
+  custodyRef: string;
+  rehearsalRef: string;
+  terminalEvidenceRef: string;
+  backgroundChecksRef: string;
+  recoveryClearanceRef: string;
+  recoveryDisposition: 'no-pending-attempts' | 'committed' | 'definitively-uncommitted';
+}
 
-export function parseReconciliationOptions(args: string[]): ReconciliationOptions {
+const revision = (value: unknown) => typeof value === 'string' && value !== 'NO_POLICY' && /^[!-~]{1,255}$/.test(value);
+const utc = (value: string) => {
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+};
+
+// These references bind the command to the reviewed, private change record. Only the
+// custodian can establish terminal outcomes and exclusivity from actual service evidence.
+export function verifyDrainRecord({ drain, target, change, freezeRevision, drainedAtISO }: ReconciliationOptions) {
+  if (!drain || drain.change !== change || drain.stackArn !== target.stackArn || drain.tableArn !== target.tableArn ||
+      !['no-pending-attempts', 'committed', 'definitively-uncommitted'].includes(drain.recoveryDisposition) ||
+      drain.freezeRevision !== freezeRevision || drain.drainedAtISO !== drainedAtISO ||
+      ![drain.tableId, drain.writerArn, drain.writerRevision, drain.scopeApprovalRef, drain.custodyRef,
+        drain.rehearsalRef, drain.terminalEvidenceRef, drain.backgroundChecksRef, drain.recoveryClearanceRef]
+        .every((value) => typeof value === 'string' && /^[A-Za-z0-9_.:/#-]{1,256}$/.test(value)) ||
+      (drain.previousConcurrency !== 'unreserved' &&
+        (!Number.isSafeInteger(drain.previousConcurrency) || drain.previousConcurrency < 0)) ||
+      (drain.priorPolicy === null ? drain.priorPolicyRevision !== 'NO_POLICY' :
+        !revision(drain.priorPolicyRevision) || drain.priorPolicyRevision === freezeRevision)) {
+    throw new ReconciliationError('Incomplete or mismatched freeze and drain record');
+  }
+  const timeout = drain.maxWriterTimeoutSeconds;
+  const queueDelay = drain.asyncQueue === 'none' ? 0 : drain.asyncQueue === 'expired' ? 6 * 3600 : NaN;
+  const earliest = utc(drain.cutoffISO) + (timeout + queueDelay) * 1000;
+  const drainedAt = utc(drainedAtISO);
+  const now = Date.now();
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 900 ||
+      !(earliest <= drainedAt && drainedAt <= now && now < utc(drain.expiresAtISO))) {
+    throw new ReconciliationError('Incomplete drain interval or expired freeze window');
+  }
+  promotionFreezePolicy(target, drain.operatorUserId, drain.priorPolicy);
+}
+
+export function parseReconciliationOptions(
+  args: string[],
+  readRecord = (path: string) => readFileSync(path, 'utf8')
+): ReconciliationOptions {
   const [mode, ...parameters] = args;
   if (mode !== 'preflight' && mode !== 'reconcile' && mode !== 'verify-enable') {
     throw new ReconciliationError('Specify preflight, reconcile or verify-enable');
   }
-  const flags = ['--profile', '--stack-arn', '--table-arn', '--studio', '--freeze-revision', '--drained-at', '--change'];
+  const flags = ['--profile', '--stack-arn', '--table-arn', '--studio', '--freeze-revision', '--drained-at', '--change', '--drain-record'];
   const values = new Map<string, string>();
   for (let index = 0; index < parameters.length; index += 2) {
     const flag = parameters[index];
@@ -39,68 +100,27 @@ export function parseReconciliationOptions(args: string[]): ReconciliationOption
     }
     values.set(flag, value);
   }
-  const [profile, stackArn, tableArn, studioId, freezeRevision, drainedAtISO, change] =
+  const [profile, stackArn, tableArn, studioId, freezeRevision, drainedAtISO, change, recordPath] =
     flags.map((flag) => values.get(flag) ?? '');
   const stack = /^arn:aws:cloudformation:(us-[a-z]+-\d):(\d{12}):stack\/BellaMujerApiStack\/[\da-f-]{36}$/.exec(stackArn);
-  const table = /^arn:aws:dynamodb:(us-[a-z]+-\d):(\d{12}):table\/([A-Za-z0-9_.-]{3,255})$/.exec(tableArn);
-  const drainedAt = new Date(drainedAtISO);
+  const table = tableArnPattern.exec(tableArn);
   if (!stack || !table || stack[1] !== table[1] || stack[2] !== table[2] || studioId !== 'bella-mujer' ||
-      !/^[A-Za-z0-9_.-]{1,100}$/.test(profile) || !/^[A-Za-z0-9_+=/-]{1,256}$/.test(freezeRevision) ||
-      !/^[A-Za-z0-9_.-]{1,100}$/.test(change) || !Number.isFinite(drainedAt.getTime()) ||
-      drainedAt.toISOString() !== drainedAtISO || drainedAt.getTime() > Date.now()) {
+      !/^[A-Za-z0-9_.-]{1,100}$/.test(profile) || !revision(freezeRevision) ||
+      !/^[A-Za-z0-9_.-]{1,100}$/.test(change) || !recordPath) {
     throw new ReconciliationError('Invalid target, freeze revision, drain time or change reference');
   }
-  return {
-    mode, profile, freezeRevision, drainedAtISO, change,
+  let drain: DrainRecord;
+  try {
+    drain = JSON.parse(readRecord(recordPath));
+  } catch {
+    throw new ReconciliationError('Cannot read the required JSON drain record');
+  }
+  const options: ReconciliationOptions = {
+    mode, profile, freezeRevision, drainedAtISO, change, drain,
     target: { account: table[2], region: table[1], stackArn, tableArn, tableName: table[3], studioId }
   };
-}
-
-export function promotionFreezeStatements(target: ReconciliationTarget, operatorUserId: string) {
-  const studioId = target.studioId;
-  const promotion = promotionPartitionKey(studioId);
-  const timestamp = '2000-01-01T00:00:00.000Z';
-  const metadata = [
-    promotionAuditKey(studioId, timestamp, '00000000-0000-4000-8000-000000000001').pk,
-    promotionCreateIdempotencyKey(studioId, '0'.repeat(64)).pk
-  ];
-  const partitions = [promotion, ...metadata];
-  const capacityAttributes = Object.keys(promotionCapacityToDynamoItem({
-    studioId, count: 0, state: 'READY', reconciledAtISO: timestamp
-  }));
-  const writeActions = ['dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem',
-    'dynamodb:BatchWriteItem', 'dynamodb:PartiQLInsert', 'dynamodb:PartiQLUpdate', 'dynamodb:PartiQLDelete'];
-  const denial = { Effect: 'Deny', Principal: '*', Resource: target.tableArn };
-  const onPartitions = (keys: string[]) => ({ 'ForAnyValue:StringEquals': { 'dynamodb:LeadingKeys': keys } });
-
-  return [
-    { ...denial, Sid: 'PromotionFreezeMetadata', Action: writeActions, Condition: onPartitions(metadata) },
-    { ...denial, Sid: 'PromotionFreezeOtherWrites', Action: writeActions.slice(1), Condition: onPartitions([promotion]) },
-    { ...denial, Sid: 'PromotionFreezeOtherPrincipals', Action: 'dynamodb:PutItem', Condition: {
-      ...onPartitions([promotion]), StringNotEquals: { 'aws:userid': operatorUserId }
-    } },
-    { ...denial, Sid: 'PromotionFreezeTransactionalPut', Action: 'dynamodb:PutItem', Condition: {
-      'ForAnyValue:StringEquals': { 'dynamodb:LeadingKeys': [promotion], 'dynamodb:EnclosingOperation': ['TransactWriteItems'] }
-    } },
-    { ...denial, Sid: 'PromotionFreezePutAttributeAllowlist', Action: 'dynamodb:PutItem', Condition: {
-      ...onPartitions([promotion]), 'ForAnyValue:StringNotEquals': { 'dynamodb:Attributes': capacityAttributes }
-    } },
-    { ...denial, Sid: 'PromotionFreezeUnscopedWrite', Action: writeActions, Condition: {
-      Null: { 'dynamodb:LeadingKeys': 'true' }
-    } },
-    { ...denial, Sid: 'PromotionFreezeUnscopedPutAttributes', Action: 'dynamodb:PutItem', Condition: {
-      ...onPartitions(partitions), Null: { 'dynamodb:Attributes': 'true' }
-    } }
-  ];
-}
-
-export function verifyPromotionFreezePolicy(policy: unknown, target: ReconciliationTarget, operatorUserId: string) {
-  const statements = (policy as { Statement?: unknown } | null)?.Statement;
-  if (!Array.isArray(statements) || !promotionFreezeStatements(target, operatorUserId).every((expected) =>
-    statements.filter((statement) => statement?.Sid === expected.Sid).length === 1 &&
-    statements.some((statement) => isDeepStrictEqual(statement, expected)))) {
-    throw new ReconciliationError('Required promotion write denies are missing from the live table policy');
-  }
+  verifyDrainRecord(options);
+  return options;
 }
 
 export async function runPromotionReconciliation(
@@ -116,10 +136,15 @@ export async function runPromotionReconciliation(
     }
     return capacity;
   };
-  const countCatalog = async () => {
-    const count = (await persistence.listPromotions(studioId)).length;
-    if (count > 100) throw new ReconciliationError('Promotion catalog capacity exceeded');
-    return count;
+  let catalog: Awaited<ReturnType<typeof persistence.listPromotions>> | undefined;
+  const readCatalog = async () => {
+    const rows = await persistence.listPromotions(studioId);
+    if (rows.length > 100) throw new ReconciliationError('Promotion catalog capacity exceeded');
+    if (catalog && !isDeepStrictEqual(catalog, rows)) {
+      throw new ReconciliationError('Canonical catalog changed under the freeze');
+    }
+    catalog = rows;
+    return rows;
   };
 
   await verifyFreeze();
@@ -128,7 +153,7 @@ export async function runPromotionReconciliation(
   let status: string;
   if (mode === 'reconcile') {
     const result = await reconcilePromotionCapacity(studioId, {
-      listPromotions: (id) => persistence.listPromotions(id),
+      listPromotions: readCatalog,
       getPromotionCapacity: (id) => persistence.getPromotionCapacity(id),
       initializePromotionCapacityIfAbsent: async (candidate) => {
         await verifyFreeze();
@@ -136,10 +161,13 @@ export async function runPromotionReconciliation(
       },
       now: () => persistence.now()
     });
+    if (result.status === 'VERIFIED_AFTER_RACE') {
+      throw new ReconciliationError('Unexpected concurrent capacity initialization under exclusive custody');
+    }
     ({ capacity, status } = result);
     count = capacity.count;
   } else {
-    count = await countCatalog();
+    count = (await readCatalog()).length;
     capacity = await readCapacity(count);
     if (mode === 'verify-enable' && !capacity) {
       throw new ReconciliationError('Writer enablement requires reconciled capacity');
@@ -147,7 +175,7 @@ export async function runPromotionReconciliation(
     status = mode === 'verify-enable' ? 'ENABLEMENT_READY' : 'PREFLIGHT';
   }
 
-  const finalCount = await countCatalog();
+  const finalCount = (await readCatalog()).length;
   const finalCapacity = await readCapacity(finalCount);
   if (finalCount !== count || !isDeepStrictEqual(finalCapacity, capacity)) {
     throw new ReconciliationError('Catalog count or capacity changed during reconciliation');
