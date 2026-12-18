@@ -20,9 +20,30 @@ import {
   resolveFrontendConfiguration
 } from '../src/shared/frontend-configuration';
 
+class PromotionWriterIntegration extends integrations.HttpLambdaIntegration {
+  constructor(private readonly writer: lambda.IFunction) {
+    super('AdminClubPromotionMutationsIntegration', writer);
+  }
+
+  protected override completeBind({ route, scope }: apigwv2.HttpRouteIntegrationBindOptions): void {
+    // CDK's default integration grant uses a wildcard for the HTTP method.
+    this.writer.addPermission('InvokePromotionWriter', {
+      scope,
+      principal: new iam.ServicePrincipal('apigateway.amazonaws.com'),
+      sourceArn: route.routeArn
+    });
+  }
+}
+
 export class BellaMujerApiStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
+
+    const promotionWriterRoutes = this.node.tryGetContext('promotionWriterRoutes');
+    if (promotionWriterRoutes !== undefined && promotionWriterRoutes !== 'disabled' &&
+        promotionWriterRoutes !== 'enabled') {
+      throw new Error('promotionWriterRoutes must be enabled or disabled');
+    }
 
     const frontend = resolveFrontendConfiguration(
       this.node.tryGetContext(FRONTEND_PRODUCTION_URLS_CONTEXT_KEY)
@@ -807,6 +828,24 @@ export class BellaMujerApiStack extends cdk.Stack {
       authorizer: adminAuthorizer,
       authorizationScopes: ['openid']
     });
+
+    if (promotionWriterRoutes === 'enabled') {
+      const writerIntegration = new PromotionWriterIntegration(adminClubPromotionMutationsFunction);
+      api.addRoutes({
+        path: '/admin/club/promotions',
+        methods: [apigwv2.HttpMethod.POST],
+        integration: writerIntegration,
+        authorizer: adminAuthorizer,
+        authorizationScopes: ['openid']
+      });
+      api.addRoutes({
+        path: '/admin/club/promotions/{promotionId}',
+        methods: [apigwv2.HttpMethod.PATCH, apigwv2.HttpMethod.DELETE],
+        integration: writerIntegration,
+        authorizer: adminAuthorizer,
+        authorizationScopes: ['openid']
+      });
+    }
 
     api.addRoutes({
       path: '/admin/gift-cards',
