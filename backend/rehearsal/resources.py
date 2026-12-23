@@ -169,10 +169,20 @@ class Resources(Table):
                                        LookupAttributes=[dict(AttributeKey='EventName', AttributeValue=event_name)]):
                     for row in page['Events']:
                         self.correlate(json.loads(row['CloudTrailEvent']), seen, jobs)
-            if not complete or (seen == self.requests.keys() and jobs == set(self.state.get('jobs', []))):
+            expected_jobs = set(self.state.get('jobs', []))
+            if self.state.get('job'):
+                expected_jobs.add(self.state['job'])
+            if seen == self.requests.keys() and jobs == expected_jobs:
+                if complete:
+                    self.save(evidenceComplete=True)
+                return
+            if not complete:
+                self.note('evidence-incomplete', missingRequests=len(self.requests.keys() - seen),
+                          missingJobs=len(expected_jobs - jobs))
                 return
             time.sleep(30)
-        self.note('incomplete', missing=len(self.requests) - len(seen), jobs=len(jobs))
+        self.note('evidence-incomplete', missingRequests=len(self.requests.keys() - seen),
+                  missingJobs=len(expected_jobs - jobs))
         raise Stop('incomplete CloudTrail evidence')
 
     def drop_logging(self):
@@ -213,12 +223,21 @@ class Resources(Table):
         require(not pending or pending in {'delete-bucket', 'delete-trail', 'delete-table',
                                            *('delete-' + r for r in ROLES)},
                 'unresolved operation needs owner review')
+        roles = list(self.state['roles'])
+        # The journal sorts dictionary keys. Resume the exact outstanding deletion first.
+        if pending and pending.removeprefix('delete-') in ROLES:
+            first = pending.removeprefix('delete-')
+            require(first in roles and not any(self.state.get(k) for k in ('table', 'trail', 'bucket', 'job')),
+                    'inconsistent role deletion state')
+            roles.remove(first)
+            roles.insert(0, first)
         self.drop_table()
         self.drop_logging()
-        for role in list(self.state['roles']):
+        for role in roles:
             args = dict(RoleName=self.plan.role_name(role))
             if self.check_role(role, deleting=True):
-                self.intent('delete-' + role)
+                if self.state['pending'] != 'delete-' + role:
+                    self.intent('delete-' + role)
                 self.owner('iam', 'delete_role', **args)
             require('Error' in self.owner('iam', 'get_role', **args, errors=['NoSuchEntity']))
             self.save(roles={r: v for r, v in self.state['roles'].items() if r != role}, pending=None)

@@ -48,6 +48,9 @@ class Run(Resources):
                 plan.table_id = self.state['table']
             self.save()
             self.note('cleanup-start' if cleanup else 'start', approval=plan.record)
+            if cleanup and self.state.get('trail') and not self.state.get('evidenceComplete'):
+                # A new process has no in-memory request list to prove complete correlation.
+                self.note('evidence-incomplete', reason='interrupted collection')
         except BaseException:
             os.close(self.lock)
             raise
@@ -179,6 +182,8 @@ class Run(Resources):
                     self.collect(False)
                 except Exception:
                     self.note('evidence-incomplete')
+            elif self.state.get('trail'):
+                self.note('evidence-incomplete', reason='no tracked requests')
             raise
         finally:
             self.cleanup()

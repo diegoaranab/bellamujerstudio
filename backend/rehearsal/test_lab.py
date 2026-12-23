@@ -243,6 +243,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(self.lab.jobs), 3)
         rows = [json.loads(r) for r in (self.path / 'events.jsonl').read_text().splitlines()]
         self.assertEqual(rows[-1]['kind'], 'cleanup-verified')
+        self.assertTrue(self.lab.state['evidenceComplete'])
+        self.assertNotIn('evidence-incomplete', [r['kind'] for r in rows])
         self.assertEqual(sum(r['kind'] == 'correlated' for r in rows), len(self.lab.requests))
         for name in (c['name'] for c in self.plan.preview()['preview']['cases']):
             self.assertGreaterEqual(sum(r.get('case') == name and r['kind'] == 'verified' for r in rows), 9)
@@ -278,6 +280,122 @@ class Tests(unittest.TestCase):
         self.lab.cleanup()
         self.assertFalse(self.lab.roles)
         self.assertEqual(self.lab.calls.count('delete_table'), 1)
+
+    def journal(self):
+        return [json.loads(line) for line in (self.path / 'events.jsonl').read_text().splitlines()]
+
+    def interrupt_role_deletion(self, accepted):
+        self.lab.create_roles()
+        original = self.lab.respond
+        name = self.plan.role_name('probe')
+
+        def interrupted(actor, operation, data):
+            if operation == 'delete_role' and data['RoleName'] == name:
+                if accepted:
+                    original(actor, operation, data)
+                raise KeyboardInterrupt
+            return original(actor, operation, data)
+
+        with patch.object(self.lab, 'respond', interrupted), self.assertRaises(KeyboardInterrupt):
+            self.lab.cleanup()
+        os.close(self.lab.lock)
+        resumed = Run(Plan(self.plan.record), self.path, True)
+        self.lab.state, self.lab.lock = resumed.state, resumed.lock
+        self.assertEqual(self.lab.state['pending'], 'delete-probe')
+        self.assertEqual(name in self.lab.roles, not accepted)
+        return name
+
+    def test_resume_role_before_service_acceptance(self):
+        self.interrupt_role_deletion(False)
+        self.lab.cleanup()
+        self.assertFalse(self.lab.roles or self.lab.inline or self.lab.state['pending'])
+        self.assertEqual(self.lab.calls.count('delete_role'), 6)
+
+    def test_resume_role_after_service_acceptance(self):
+        self.interrupt_role_deletion(True)
+        self.lab.cleanup()
+        self.assertFalse(self.lab.roles or self.lab.inline or self.lab.state['pending'])
+        self.assertEqual(self.lab.calls.count('delete_role'), 5)
+
+    def test_resume_role_rejects_replacement_before_other_deletions(self):
+        name = self.interrupt_role_deletion(False)
+        self.lab.roles[name]['RoleId'] = 'AROAOTHER'
+        self.lab.calls.clear()
+        with self.assertRaisesRegex(Stop, 'role drift'):
+            self.lab.cleanup()
+        self.assertNotIn('delete_role_policy', self.lab.calls)
+        self.assertNotIn('delete_role', self.lab.calls)
+
+    def stage_job(self, status):
+        self.lab.create_roles()
+        self.lab.create_logging()
+        self.lab.create_table()
+        self.lab.freeze(self.plan.prior, None)
+        arn = self.plan.ddb + 'bulk-operation/' + str(uuid4())
+        token = str(uuid4())
+        self.lab.save(job=arn, bulkToken=token)
+        self.lab.jobs[arn] = dict(BulkOperationArn=arn, BulkOperationStatus=status, ClientToken=token,
+                                  TableDetails=[dict(TableName=self.plan.name, TableId=self.plan.table_id)])
+        return self.lab.jobs[arn]
+
+    def test_terminal_failure_is_recorded_and_cleanup_finishes(self):
+        self.stage_job('FAILED')
+        self.lab.cleanup()
+        self.assertFalse(self.lab.table or self.lab.roles or self.lab.doc or self.lab.bucket_exists or self.lab.trail_exists)
+        self.assertTrue(any(r['kind'] == 'terminal' and r['status'] == 'FAILED' for r in self.journal()))
+        self.assertEqual(self.journal()[-1]['kind'], 'cleanup-verified')
+
+    def test_terminal_errors_still_fail_execution(self):
+        self.stage_job('COMPLETED_WITH_ERRORS')
+        with self.assertRaisesRegex(Stop, 'bulk job failed'):
+            self.lab.finish_job()
+        self.lab.cleanup()
+        self.assertFalse(self.lab.table or self.lab.roles)
+
+    def test_active_or_mismatched_job_prevents_teardown(self):
+        job = self.stage_job('IN_PROGRESS')
+        with self.assertRaisesRegex(Stop, 'job still active'):
+            self.lab.cleanup()
+        job.update(BulkOperationStatus='CANCELLED', ClientToken='different')
+        with self.assertRaisesRegex(Stop, 'job drift'):
+            self.lab.cleanup()
+        self.assertTrue(self.lab.doc and self.lab.table and self.lab.roles)
+        self.assertNotIn('delete_table', self.lab.calls)
+
+    def test_empty_failure_collection_marks_missing_before_teardown(self):
+        self.lab.fail = True
+        objects = self.lab.objects
+
+        def no_logs(prefix):
+            return [] if prefix.startswith('AWSLogs/') else objects(prefix)
+
+        with patch.object(self.lab, 'objects', no_logs), self.assertRaisesRegex(Stop, 'synthetic failure'):
+            self.lab.execute()
+        rows = self.journal()
+        marker = next(r for r in rows if r['kind'] == 'evidence-incomplete')
+        self.assertGreater(marker['missingRequests'], 0)
+        self.assertGreater(marker['missingJobs'], 0)
+        self.assertLess(rows.index(marker), next(i for i, r in enumerate(rows) if r.get('resource') == 'trail'))
+        self.assertFalse(self.lab.trail_exists or self.lab.bucket_exists)
+
+    def test_resumed_cleanup_cannot_certify_uncollected_logs(self):
+        self.lab.create_logging()
+        os.close(self.lab.lock)
+        resumed = Run(Plan(self.plan.record), self.path, True)
+        self.lab.state, self.lab.lock = resumed.state, resumed.lock
+        self.assertEqual(self.journal()[-1]['kind'], 'evidence-incomplete')
+        self.lab.cleanup()
+        self.assertFalse(self.lab.trail_exists or self.lab.bucket_exists)
+
+    def test_partial_evidence_reports_only_missing_correlations(self):
+        self.lab.create_roles()
+        self.lab.create_logging()
+        self.lab.create_table()
+        self.lab.state['jobs'] = ['missing-job']
+        self.lab.collect(False)
+        marker = self.journal()[-1]
+        self.assertEqual(marker['kind'], 'evidence-incomplete')
+        self.assertEqual((marker['missingRequests'], marker['missingJobs']), (0, 1))
 
     def test_wrong_target(self):
         self.lab.create_roles()
