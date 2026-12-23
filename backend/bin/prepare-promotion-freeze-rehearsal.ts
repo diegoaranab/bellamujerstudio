@@ -1,14 +1,47 @@
 #!/usr/bin/env node
 // Offline only. Produces AWS CLI inputs, never resolves credentials or submits requests.
+import { readFileSync } from 'node:fs';
 import { promotionCapacityToDynamoItem } from '../src/club/club-persistence';
 import { promotionFreezePolicy, tableArnPattern } from '../src/operations/promotion-freeze';
 
-export function prepareRehearsal(tableArn: string, productionAccount: string, operatorUserId: string) {
+// Offline cross-check only. Authorization and fresh AWS reads are required by the runbook.
+export interface SharedLab {
+  clubTableArn: string;
+  runId: string;
+  expectedTableId: string;
+  expiresAt: string;
+  table: { TableArn: string; TableId: string; TableStatus: string };
+  tags: { Key: string; Value: string }[];
+}
+
+function sharedLabBinding(lab: SharedLab, tableArn: string, account: string, operator: string) {
+  const prefix = 'arn:aws:dynamodb:us-east-1:' + account + ':table/';
+  const club = tableArnPattern.exec(lab.clubTableArn);
+  const expires = Date.parse(lab.expiresAt);
+  const now = Date.now();
+  if (typeof lab.clubTableArn !== 'string' || !club || !lab.clubTableArn.startsWith(prefix) ||
+      club[3].startsWith('bm-freeze-lab-') || typeof lab.runId !== 'string' || !/^[a-f0-9]{16}$/.test(lab.runId) ||
+      tableArn !== prefix + 'bm-freeze-lab-' + lab.runId || lab.table.TableArn !== tableArn ||
+      lab.table.TableStatus !== 'ACTIVE' || typeof lab.expectedTableId !== 'string' ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(lab.expectedTableId) ||
+      lab.table.TableId !== lab.expectedTableId || !Array.isArray(lab.tags) ||
+      lab.tags.filter(t => t.Key === 'BMFreezeRun').length !== 1 ||
+      !lab.tags.some(t => t.Key === 'BMFreezeRun' && t.Value === lab.runId) ||
+      !/^AROA[A-Z0-9]+:[\w+=,.@-]{2,64}$/.test(operator) ||
+      !Number.isFinite(expires) || new Date(expires).toISOString() !== lab.expiresAt ||
+      expires <= now || expires - now > 86_400_000) {
+    throw new Error('Invalid or expired same-account lab binding');
+  }
+  return { runId: lab.runId, tableId: lab.expectedTableId, expiresAt: lab.expiresAt };
+}
+
+export function prepareRehearsal(tableArn: string, productionAccount: string, operatorUserId: string, lab?: SharedLab) {
   const match = tableArnPattern.exec(tableArn);
   if (!match || !/^bm-freeze-lab-[a-f0-9]{16}$/.test(match[3]) || !/^\d{12}$/.test(productionAccount) ||
-      match[2] === productionAccount) {
-    throw new Error('Require a disposable bm-freeze-lab table in a separate account');
+      (match[2] === productionAccount) !== (lab !== undefined)) {
+    throw new Error('Require a disposable bm-freeze-lab table and matching isolation mode');
   }
+  const binding = lab === undefined ? undefined : sharedLabBinding(lab, tableArn, productionAccount, operatorUserId);
   const TableName = match[3];
   const studioId = 'bella-mujer';
   const policy = promotionFreezePolicy({ tableArn, studioId }, operatorUserId, null);
@@ -75,10 +108,14 @@ export function prepareRehearsal(tableArn: string, productionAccount: string, op
   add('operator-wrong-key', 'put-item', put({ ...capacity, ...directory }), 'deny', 'operator');
   add('operator-audit', 'put-item', put({ ...capacity, ...audit }), 'deny', 'operator');
   add('operator-create', 'put-item', init, 'success', 'operator');
-  return { tableArn, operatorUserId, policy, cases };
+  return { tableArn, operatorUserId, policy, cases, ...(binding ? { sharedLab: binding } : {}) };
 }
 
 if (require.main === module) {
-  const [tableArn, productionAccount, operatorUserId] = process.argv.slice(2);
-  console.log(JSON.stringify(prepareRehearsal(tableArn, productionAccount, operatorUserId), null, 2));
+  const args = process.argv.slice(2);
+  if (args.length !== 3 && !(args.length === 5 && args[3] === '--same-account' && args[4])) {
+    throw new Error('Expected table ARN, production account, operator UserId and optional --same-account FILE');
+  }
+  const lab = args.length === 5 ? JSON.parse(readFileSync(args[4], 'utf8')) : undefined;
+  console.log(JSON.stringify(prepareRehearsal(args[0], args[1], args[2], lab), null, 2));
 }
