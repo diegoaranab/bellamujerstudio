@@ -163,24 +163,31 @@ class Table:
         p = self.plan
         self.controls('probe')
         self.check_bucket()
+        require(self.objects('in/') == ['in/row.jsonl'], 'unexpected bulk input')
+        with self.owner('s3', 'get_object', **self.bucket, Key='in/row.jsonl')['Body'] as body:
+            expected = (compact({'Item': key}) + '\n').encode()
+            require(body.read(len(expected) + 1) == expected, 'bulk input changed')
         require(self.get(key) is None)
         token = str(uuid4())
         target = dict(S3Bucket=p.bucket, S3BucketOwner=p.account)
         require(not self.objects('out/' + token + '/'))
+        self.check_policy()
         self.save(bulkToken=token)
         self.intent('bulk-start')
-        reply = self.attempt('probe', 'bulk', 'start_bulk_put_items', dict(
+        reply = self.request('start_bulk_put_items', 'probe', errors=['AccessDeniedException'],
             ClientToken=token, TableName=p.name, PerformanceTier='STANDARD',
             InputS3Configuration=dict(target, S3KeyPrefix='in/', InputFormat='DYNAMODB_JSON', InputCompressionType='NONE'),
-            OutputS3Configuration=dict(target, S3KeyPrefix='out/' + token + '/', OutputType=['ERROR'])),
-            'deny' if held else 'success')
-        if not held:
+            OutputS3Configuration=dict(target, S3KeyPrefix='out/' + token + '/', OutputType=['ERROR']))
+        # Persist even a forbidden acceptance before classifying the control. Cleanup must drain it.
+        if 'Error' in reply:
+            self.save(pending=None)
+        else:
             arn = reply['BulkOperationDescription']['BulkOperationArn']
             require(re.fullmatch(re.escape(p.ddb) + 'bulk-operation/[A-Za-z0-9-]+', arn))
             self.save(job=arn, pending=None)
+        self.track('probe', 'start_bulk_put_items', reply, 'deny' if held else 'success', 'bulk')
+        if not held:
             self.finish_job()
-        else:
-            self.save(pending=None)
         self.idle()
         require(self.get(key) == (None if held else key), 'bulk result mismatch')
         self.controls('probe')
@@ -219,6 +226,7 @@ class Table:
         if self.state.get('job'):
             self.finish_job()
         if self.state['pending'] != 'delete-table':
+            self.check_role('controller')
             self.idle()
             self.restore()
             if self.state['policy'] == self.plan.prior:

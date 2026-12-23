@@ -172,8 +172,8 @@ class Run(Resources):
             self.idle()
             Exercise(self).run()
             self.collect(True)
-        except BaseException:
-            self.note('failed')
+        except BaseException as exc:
+            self.note('failed', reason=str(exc) if isinstance(exc, Stop) else type(exc).__name__)
             if self.state.get('trail') and self.requests:
                 try:
                     self.collect(False)

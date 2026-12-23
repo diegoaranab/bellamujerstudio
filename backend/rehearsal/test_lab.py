@@ -42,7 +42,7 @@ class Fake(Run):
     bucket_exists = trail_exists = False
     doc = None
     revision = NO_POLICY
-    interrupt = fail = False
+    interrupt = fail = accept_frozen_bulk = False
 
     def __init__(self, plan, directory):
         super().__init__(plan, directory)
@@ -52,6 +52,8 @@ class Fake(Run):
         validate_parameters(params, shapes(service)[operation].input_shape)
         if operation == 'list_objects_v2' and params['Prefix'].startswith('AWSLogs'):
             yield dict(Contents=[dict(Key=params['Prefix'] + 'events.json.gz')])
+        elif operation == 'list_objects_v2' and params['Prefix'] == 'in/' and hasattr(self, 'bulk_item'):
+            yield dict(Contents=[dict(Key='in/row.jsonl')])
         elif operation == 'list_bulk_operations':
             yield dict(BulkOperationsSummaryList=list(self.jobs.values()))
         elif operation == 'lookup_events':
@@ -120,6 +122,8 @@ class Fake(Run):
             return dict(AdvancedEventSelectors=p.selectors)
         if op == 'get_trail_status':
             return dict(IsLogging=True)
+        if op == 'get_object' and data['Key'] == 'in/row.jsonl':
+            return dict(Body=io.BytesIO((compact(dict(Item=self.bulk_item)) + '\n').encode()))
         if op == 'get_object':
             base = dict(awsRegion=REGION, recipientAccountId=p.account, eventSource='dynamodb.amazonaws.com',
                         resources=[dict(ARN=p.arn)])
@@ -165,7 +169,7 @@ class Fake(Run):
         if op == 'put_object':
             self.bulk_item = json.loads(data['Body'])['Item']
         if op == 'start_bulk_put_items':
-            if self.doc and self.doc != p.prior:
+            if self.doc and self.doc != p.prior and not self.accept_frozen_bulk:
                 return dict(Error=dict(Code='AccessDeniedException', Message='explicit deny in a resource policy dynamodb:BulkPutItems'))
             arn = p.ddb + 'bulk-operation/' + str(uuid4())
             self.jobs[arn] = dict(BulkOperationArn=arn, BulkOperationStatus='COMPLETED', ClientToken=data['ClientToken'],
@@ -245,6 +249,14 @@ class Tests(unittest.TestCase):
         for f in self.path.iterdir():
             private(f)
             self.assertNotIn('AccessKey', f.read_text())
+
+    def test_unexpected_frozen_job_drained_before_cleanup(self):
+        self.lab.accept_frozen_bulk = True
+        with self.assertRaisesRegex(Stop, 'unexpected service result'):
+            self.lab.execute()
+        self.assertEqual(len(self.lab.jobs), 2)
+        self.assertEqual(set(self.lab.state['jobs']), set(self.lab.jobs))
+        self.assertFalse(self.lab.roles or self.lab.table or self.lab.doc or self.lab.bucket_exists)
 
     def test_failure_restores_and_cleans(self):
         self.lab.fail = True
