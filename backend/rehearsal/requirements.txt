@@ -1,0 +1,3 @@
+# Only the local rehearsal tool uses this SDK.
+boto3==1.45.7
+botocore==1.45.7

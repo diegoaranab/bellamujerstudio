@@ -18,6 +18,82 @@ This option shares an administrative boundary. It tests policy behavior on a fre
 - Use dedicated private S3 storage with lab-only permissions and lifecycle cleanup. Capture management evidence through existing event history where available. Scope new CloudTrail data events to the exact lab table ARN. Never change existing production trails or collect unrelated payloads. Keep evidence outside disposable storage. Stop on unexpected spending, an identity or table change, insufficient time for cleanup or a missing control. Reserve time for cleanup before expiry. If access expires, obtain fresh cleanup authorization and reverify ownership.
 - Recheck the exact ARN, TableId, run tag, region, STS identity and expiry before each operation, including deletion. The generator checks supplied metadata offline and cannot authenticate it or enforce permissions. Keep the manifest in the private run directory. Never reuse it across tables, operator sessions or windows.
 
+## Automated single-account workflow
+
+**Preparation only.** The owner selected this mode for the MVP. The [local runner](../../backend/rehearsal/run.py) is separate from CDK and both production commands. It uses the existing compiled TypeScript generator and merger. Python 3.12 with an isolated, pinned boto3 client provides the bulk APIs missing from the repository's Node client. No AWS access occurs in the default command, preview or tests.
+
+```bash
+umask 077
+npm run backend:build
+python3 backend/rehearsal/run.py
+# Choose an absolute private work directory outside the checkout.
+python3 -m venv "${WORK:?}/venv"
+py="$WORK/venv/bin/python"
+"$py" -m pip install -r backend/rehearsal/requirements.txt
+"$py" -m unittest discover -s backend/rehearsal -v
+```
+
+From a trusted clean checkout, independently verify and privately record the following JSON fields in `$WORK/approval.json` (0600). Keep retained evidence on encrypted storage. Review permissions, ownership, spending, existing trail copies, session custody and absence of conflicting automation before signing. Restrict access to the lab resources throughout. Protect the AWS config, CLI, Python installation, PATH and built files. Never use untrusted credential processes or CLI history. The tool cannot enforce exclusive access by the account administrator.
+
+| Required field | Approved value |
+|---|---|
+| account, region | 12-digit string, `us-east-1` |
+| principalArn, userId, profile | Exact IAM user ARN, matching AIDA ID and named CLI v2 temporary login for setup and evidence only. Verify by STS. Neither existing administrator profile is a test role. |
+| clubTableArn | Existing Club ARN independently verified from stack output and DescribeTable |
+| runId, tableArn | New `openssl rand -hex 8` and exact ARN for `bm-freeze-lab-<runId>` |
+| sha, expiresAt | Reviewed merged 40-hex HEAD and canonical UTC timestamp with milliseconds. Reserve 4–24 hours before starting. |
+| approvalRef, cleanupOwner, costLimitUSD | Private written authorization reference, owner alias (simple letters, numbers, dot, hyphen or underscore) and approved numeric limit from 0.10 to 5 USD |
+
+```bash
+tool=backend/rehearsal/run.py
+"$py" "$tool" plan "$WORK/approval.json" > "$WORK/preview.json"
+```
+
+Review the digest and full preview including role grants, trust, selectors and 34 cases. The placeholder ID and session in the preview cannot supply a live binding. Approve that digest and action independently. The digest prevents an accidental change of inputs. It does not authenticate consent. Start with no AWS environment variables. **Only after separate written live authorization**, set `APPROVED_DIGEST` from the signed record and use this single command with a new private directory.
+
+```bash
+"$py" "$tool" run "$WORK/approval.json" --directory "$WORK/run" --authorize "run-${APPROVED_DIGEST:?}"
+```
+
+The command checks tracked HEAD, rebuilds, verifies the pinned custodian, compares stack and Club metadata and rejects a pre-existing table. It creates the lab, pins TableId from CreateTable, regenerates inputs using independent reads and runs three lifecycles (absent policy, prior Scan deny, restricted operator). Each has before, frozen and restored passes. It includes writer transactions, direct and out-of-scope controls, conditional retries, bulk submission and terminal evidence. A failed request, ambiguous cancellation, partial batch, changed policy or missing correlation prevents success. Expect fail-closed stops if AWS normalizes policy documents differently, propagation exceeds the observation interval or the requested evidence is unavailable.
+
+### Temporary scope and isolation
+
+Use the preview as the exact IAM review artifact. For prefix `bm-freeze-lab-<runId>`, all five roles use the suffixes below, one inline policy each, an exact custodian and session name, a four-hour maximum STS session and a hard UTC deny. They cannot assume roles, change IAM, invoke Lambda or access other tables. No keys, permanent grants, CloudFormation lab stack, Lambda, API, indexing or replication. Before allowing the run, verify no competing policies, untrusted resource grants, existing sessions or path back to Club. Only the named custodian login may refresh. Lost test credentials invalidate that pass.
+
+| Identity | Resources and permissions |
+|---|---|
+| controller | One on-demand table named by the prefix. CreateTable, TagResource, DescribeTable, DescribeTimeToLive, DescribeKinesisStreamingDestination, ListTagsOfResource, Get/Put/DeleteResourcePolicy, Get/Put/DeleteItem, Scan and DeleteTable. |
+| operator and probe | PutItem, UpdateItem, DeleteItem, BatchWriteItem and three PartiQL mutation actions only on this table. Positive baseline and restored controls validate otherwise sufficient grants. |
+| probe only | BulkPutItems on the run-tagged table. StartBulkOperation only on the regional account bulk-operation/* namespace. S3 ListBucket with input prefix, GetObject under in/, PutObject and AbortMultipartUpload under out/. |
+| restricted | GetItem/Query for three promotion partitions. Direct catalog PutItem with present leading key and all seven attributes, no extra names, absent enclosure and no returned old values. The command still owns key values and the create condition. |
+| writer | Deployed DynamoDB conditions copied for the experiment. GetItem for catalog and creation, transactional PutItem for all three partitions and transactional UpdateItem/DeleteItem for catalog only. |
+
+The existing custodian needs the following capabilities for the run only. Do not create another administrator or grant the test sessions these permissions.
+
+- STS GetCallerIdentity and AssumeRole for those five roles. IAM CreateRole, TagRole, GetRole, ListAttachedRolePolicies, ListRolePolicies, GetRolePolicy, PutRolePolicy, DeleteRolePolicy and DeleteRole on those names. No PassRole.
+- CloudFormation DescribeStacks for BellaMujerApiStack and DynamoDB DescribeTable for the Club and lab metadata. Read-only ListBulkOperations across the approved region and DescribeBulkOperation only for the exact returned job. No job cancellation. Stop on any outstanding regional job. No Club item read or write.
+- One [account-regional bucket](https://docs.aws.amazon.com/AmazonS3/latest/userguide/gpbucketnamespaces.html) named `<prefix>-<account>-us-east-1-an`. CreateBucket, TagResource, GetBucketTagging, GetBucketVersioning, GetBucketPublicAccessBlock, PutLifecycleConfiguration, GetBucketPolicy, PutBucketPolicy, ListBucket, ListBucketVersions, ListBucketMultipartUploads, DeleteBucket and scoped PutObject (one synthetic input), GetObject (trail logs), DeleteObject (lab prefixes). Block public access, no versioning, one-day lifecycle with incomplete upload expiry. [CloudTrail delivery](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/create-s3-bucket-policy-for-cloudtrail.html) gets GetBucketAcl and PutObject only under the account log prefix with the exact source trail and owner ACL.
+- One regional trail named by the prefix. CreateTrail, AddTags, GetTrail, ListTags, PutEventSelectors, GetEventSelectors, GetTrailStatus, StartLogging, StopLogging, DeleteTrail. LookupEvents for management correlation. No edits to existing trails. [Advanced selectors](https://docs.aws.amazon.com/awscloudtrail/latest/APIReference/API_AdvancedFieldSelector.html) require Data, AWS::DynamoDB::Table and exact ARN equality. Only matching events are retained in the private journal. Management history is filtered by operation then request and principal in memory.
+
+### AWS evidence and open gates
+
+- [DynamoDB authorization](https://docs.aws.amazon.com/service-authorization/latest/reference/list_dynamodb.html) classifies EnclosingOperation as String. [IAM guidance](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-single-vs-multi-valued-context-keys.html) advises against set operators on scalars. The [transaction example](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html) and deployed writer use ForAnyValue. Preserve the experiment, require real direct and transactional outcomes, and separately review discrepancies. [LeadingKeys and Attributes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html) support a narrow temporary operator, subject to live verification and exclusive custody.
+- [Bulk permissions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/BulkPutItems.Considerations.html) expressly say the start checks the table policy. The [general support matrix](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/rbac-iam-actions.html) does not explicitly list bulk. The table action and start are distinct. A job ID does not exist before start. No lab identity gets wildcard monitoring or cancellation. Require independent approval of this start scope with the exact table allow and explicit other-table deny. If that isolation cannot be established, **stop**. Require policy acceptance, a completed positive job, explicit table-action denial and no outstanding job. Correlate StartBulkOperation management records and BulkPutItems service events by operation ARN. A rejected start should create no job.
+- [Event history](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/view-cloudtrail-events.html) covers regional management events for 90 days. [DynamoDB data calls](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/logging-using-cloudtrail.html) require explicit logging. Allow delivery lag. Correlation for denials, PartiQL and bulk still needs AWS validation. Never infer a pass from missing records. Independently review request IDs, role custody, deny attribution and cleanup before signing a result. The [production concurrency gate](./PROMOTION_WRITER_OPERATIONS.md#outstanding-production-controls) remains separate.
+
+### Cost and recovery
+
+The offline model made about 44,000 service requests plus STS checks, predominantly metadata. Plan roughly 1.5–3.3 hours at 50–120 ms per call with propagation and delivery margin. Keep 15 minutes for cleanup. In us-east-1, budgeting 10,000 [CloudTrail data events](https://aws.amazon.com/cloudtrail/pricing/) at $0.10 per 100,000, 2,000 writes and 8,000 strong reads at [DynamoDB rates](https://aws.amazon.com/dynamodb/pricing/) of $0.625 and $0.125 per million, three tiny standard bulk rows (1 KB minimum each), 2,000 [S3](https://aws.amazon.com/s3/pricing/) PUT/LIST and 2,000 GET plus brief storage gives about $0.03. Allow $0.10 for the isolated exercise. Each extra paid management copy could add about $2 per 100,000 events. Check existing trails, Config, security tooling, transfer and taxes before approval. The limit is an owner-monitored stop, not a billing cap. Abort on unexpected spend.
+
+On failure the runner attempts evidence collection and verified cleanup. Preserve the approval, preview, private 0600 journal and atomic state file. Correlate the sanitized receipt with management history and check for leftovers even after a normal exit. With confirmed exclusive custody, a stopped process, unchanged approved window and **separate cleanup authorization**, resume cleanup only.
+
+```bash
+"$py" "$tool" cleanup "$WORK/approval.json" --directory "$WORK/run" --authorize "cleanup-${APPROVED_DIGEST:?}"
+```
+
+The runner checks ownership, terminal jobs, prior policy and revision, removes the lab table, stops and removes its trail, empties and removes the bucket and removes inline grants and roles. It verifies absence. It never adopts an unreceipted creation or blindly replays a write. An ambiguous creation, policy or bulk response, interrupted delete before service acceptance, active job, changed ID, unexpected objects or versions, expired window or lost state may require owner recovery. Stop callers, inventory exact tagged resources, use original creation and management receipts and obtain fresh cleanup authority before resolving any ambiguity. Never edit the journal to force success. Lifecycle expiration is asynchronous and does not remove the bucket or other resources. Do not reuse the run ID even after cleanup.
+
 ## Generate the case file locally
 
 From the repository root set `LAB_TABLE_ARN`, `PRODUCTION_ACCOUNT` (verified operational account), `LAB_OPERATOR_USER_ID` and `LAB_DIR` (new private absolute directory). The three-argument form rejects the operational account. The single-account path also requires `--same-account` and a private binding file. Set `LAB_MODE` to `separate` or `same`. For `same`, export `CLUB_TABLE_ARN`, `LAB_RUN_ID`, `LAB_TABLE_ID` and `LAB_EXPIRES_AT` from the approved record (canonical UTC with milliseconds). Set `CONTROLLER_PROFILE` to the verified temporary controller. Use the lab operator's current assumed-role STS UserId, never the administrator ID.
