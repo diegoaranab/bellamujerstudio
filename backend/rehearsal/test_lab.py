@@ -19,6 +19,7 @@ from exercise import outcome
 from lab import NO_POLICY, ATTRS, SCHEMA
 from plan import CATALOG, REGION, ROLES, Plan, Stop, compact, digest, utc
 from run import Run, live_guard, private
+from resources import START_READS, selector_issue
 
 
 def approval():
@@ -119,7 +120,7 @@ class Fake(Run):
         if op == 'list_tags':
             return dict(ResourceTagList=[dict(TagsList=p.tags)])
         if op == 'get_event_selectors':
-            return dict(AdvancedEventSelectors=p.selectors)
+            return dict(TrailARN=p.trail, AdvancedEventSelectors=p.selectors)
         if op == 'get_trail_status':
             return dict(IsLogging=True)
         if op == 'get_object' and data['Key'] == 'in/row.jsonl':
@@ -453,6 +454,97 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(Stop, 'tags changed'):
             self.lab.reset({}, None)
         self.assertNotIn('delete_item', self.lab.calls)
+
+    def test_selector_scope_only_ignores_field_order(self):
+        selector, = self.plan.selectors
+        fields = selector['FieldSelectors']
+        config = dict(TrailARN=self.plan.trail, AdvancedEventSelectors=[selector])
+        for changed in (dict(config, TrailARN='other'), dict(config, EventSelectors=[{}]),
+                        dict(config, AdvancedEventSelectors=[]),
+                        dict(config, AdvancedEventSelectors=[selector, selector])):
+            self.assertTrue(selector_issue(changed, self.plan))
+        for bad in (dict(selector, Name='other'), dict(selector, Extra=True),
+                    dict(selector, FieldSelectors=fields[:-1]),
+                    dict(selector, FieldSelectors=fields + fields[:1]),
+                    dict(selector, FieldSelectors=fields[:2] + fields[:1]),
+                    dict(selector, FieldSelectors=fields[:2] + [dict(fields[2], Equals=['other'])]),
+                    dict(selector, FieldSelectors=fields[:2] + [dict(fields[2], StartsWith=['*'])])):
+            with self.subTest(selector=bad):
+                self.assertTrue(selector_issue(dict(config, AdvancedEventSelectors=[bad]), self.plan))
+
+    def test_reordered_fields_and_delayed_start_do_not_repeat_writes(self):
+        original = self.lab.respond
+        selector, = self.plan.selectors
+        reordered = dict(selector, FieldSelectors=selector['FieldSelectors'][::-1])
+
+        def delayed(actor, op, params):
+            if op == 'get_event_selectors':
+                return dict(TrailARN=self.plan.trail, AdvancedEventSelectors=[reordered])
+            if op == 'get_trail_status':
+                return dict(IsLogging=self.lab.calls.count(op) == 3)
+            return original(actor, op, params)
+
+        with patch.object(self.lab, 'respond', delayed):
+            self.lab.create_logging()
+        for op in ('put_event_selectors', 'start_logging'):
+            self.assertEqual(self.lab.calls.count(op), 1)
+        rows = self.journal()
+        self.assertEqual([r['enabled'] for r in rows if r['kind'] == 'logging-status'], [False, False, True])
+        self.assertEqual(sum(r.get('reordered', False) for r in rows), 4)
+        self.lab.cleanup()
+
+    def assert_logging_stop(self, operation, response, reason, nth=1):
+        original = self.lab.respond
+
+        def substituted(actor, op, params):
+            if op == operation and self.lab.calls.count(op) >= nth:
+                return dict(response)
+            return original(actor, op, params)
+
+        with patch.object(self.lab, 'respond', substituted), self.assertRaisesRegex(Stop, reason):
+            self.lab.execute()
+        self.assertNotIn('create_table', self.lab.calls)
+        self.assertFalse(self.lab.roles or self.lab.bucket_exists or self.lab.trail_exists)
+        self.assertEqual(self.journal()[-1]['kind'], 'cleanup-verified')
+
+    def test_broader_selector_stops_before_start(self):
+        self.assert_logging_stop('get_event_selectors', dict(TrailARN=self.plan.trail, EventSelectors=[{}]),
+                                 'unexpected basic selectors')
+        self.assertNotIn('start_logging', self.lab.calls)
+
+    def test_wrong_trail_after_start_stops_before_table(self):
+        self.assert_logging_stop('get_event_selectors', dict(TrailARN='wrong', AdvancedEventSelectors=self.plan.selectors),
+                                 'selector trail mismatch', nth=2)
+        self.assertEqual(self.lab.calls.count('start_logging'), 1)
+
+    def test_start_timeout_bounds_reads_and_cleans(self):
+        self.assert_logging_stop('get_trail_status', dict(IsLogging=False), 'startup timeout')
+        self.assertEqual(self.lab.calls.count('get_trail_status'), START_READS)
+        self.assertEqual(self.lab.calls.count('get_event_selectors'), START_READS + 1)
+        self.assertEqual(self.lab.calls.count('start_logging'), 1)
+
+    def test_start_delivery_error_is_immediate_and_redacted(self):
+        self.assert_logging_stop('get_trail_status', dict(IsLogging=False, LatestDeliveryError='do-not-retain'),
+                                 'CloudTrail delivery error')
+        self.assertEqual(self.lab.calls.count('get_trail_status'), 1)
+        self.assertNotIn('do-not-retain', (self.path / 'events.jsonl').read_text())
+        self.assertTrue(any(r.get('deliveryError') and r.get('request') for r in self.journal()))
+
+    def test_malformed_status_is_not_a_retry(self):
+        self.assert_logging_stop('get_trail_status', dict(IsLogging='false'), 'invalid CloudTrail logging status')
+        self.assertEqual(self.lab.calls.count('get_trail_status'), 1)
+
+    def test_active_logging_loss_is_immediate(self):
+        self.lab.create_logging()
+        original = self.lab.respond
+
+        def inactive(actor, op, params):
+            return dict(IsLogging=False) if op == 'get_trail_status' else original(actor, op, params)
+
+        with patch.object(self.lab, 'respond', inactive), self.assertRaisesRegex(Stop, 'logging stopped'):
+            self.lab.check_logging()
+        self.assertEqual(self.lab.calls.count('get_trail_status'), 2)
+        self.lab.cleanup()
 
     def test_cloudtrail_mismatch_and_redaction(self):
         self.lab.create_roles()

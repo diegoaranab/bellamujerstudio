@@ -57,6 +57,14 @@ Review the digest and full preview including role grants, trust, selectors and 3
 
 The command checks tracked HEAD, rebuilds, verifies the pinned custodian, compares stack and Club metadata and rejects a pre-existing table. It creates the lab, pins TableId from CreateTable, regenerates inputs using independent reads and runs three lifecycles (absent policy, prior Scan deny, restricted operator). Each has before, frozen and restored passes. It includes writer transactions, direct and out-of-scope controls, conditional retries, bulk submission and terminal evidence. A failed request, ambiguous cancellation, partial batch, changed policy or missing correlation prevents success. Expect fail-closed stops if AWS normalizes policy documents differently, propagation exceeds the observation interval or the requested evidence is unavailable.
 
+### CloudTrail startup and failure triage
+
+The first live attempt stopped at logging verification before table creation. The owner reported independent confirmation of cleanup. The old combined diagnostic cannot identify the failing check. No data-plane enforcement result was obtained.
+
+Before starting logging, verify the trail, bucket, run tags and exact approved advanced selector. Field order alone is immaterial. Extra conditions, missing conditions, duplicate entries, other resources or basic selectors stop the run. After one StartLogging call, recheck ownership and scope on each observation. Only an explicit false IsLogging at startup permits waiting (13 reads at most, five seconds between attempts). A delivery error, malformed status, API error or later logging loss stops execution immediately. The runner must observe active logging before creating the disposable table.
+
+Inspect private `logging-selectors` and `logging-status` events by phase, attempt and request ID. Delivery errors are recorded as a flag without the raw message. Active status alone cannot establish delivery. Require the existing independent CloudTrail correlation checks. Preserve failure evidence, verify cleanup and use a new preflight, window, run ID and authorization for another attempt. Never replay a prior approval.
+
 ### Temporary scope and isolation
 
 Use the preview as the exact IAM review artifact. For prefix `bm-freeze-lab-<runId>`, all five roles use the suffixes below, one inline policy each, an exact custodian and session name, a four-hour maximum STS session and a hard UTC deny. They cannot assume roles, change IAM, invoke Lambda or access other tables. No keys, permanent grants, CloudFormation lab stack, Lambda, API, indexing or replication. Before allowing the run, verify no competing policies, untrusted resource grants, existing sessions or path back to Club. Only the named custodian login may refresh. Lost test credentials invalidate that pass.
