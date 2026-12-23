@@ -136,3 +136,43 @@ it('only prepares offline controls for a separate disposable table with the revi
   ]);
   for (const c of manifest.cases) expect(JSON.stringify(c.input)).toContain('bm-freeze-lab-0123456789abcdef');
 });
+
+describe('explicit same-account rehearsal', () => {
+  const account = '111111111111';
+  const runId = '0123456789abcdef';
+  const tableArn = target.tableArn.replace('TestClubTable', 'bm-freeze-lab-' + runId);
+  const expectedTableId = '12345678-abcd-4000-8000-123456789abc';
+  const table = { TableArn: tableArn, TableId: expectedTableId, TableStatus: 'ACTIVE' };
+  const tags = [{ Key: 'BMFreezeRun', Value: runId }];
+  const lab = { clubTableArn: target.tableArn, runId, expectedTableId, table, tags,
+    expiresAt: new Date(Date.now() + 3600000).toISOString() };
+
+  it('binds all 34 cases and the unchanged deny policy to the temporary table', () => {
+    const manifest = prepareRehearsal(tableArn, account, operator, lab);
+    expect(manifest.sharedLab).toEqual({ runId, tableId: expectedTableId, expiresAt: lab.expiresAt });
+    verifyPromotionFreezePolicy(manifest.policy, { ...target, tableArn }, operator, null);
+    expect(manifest.cases.length).toBe(34);
+    expect(manifest.cases).toEqual(prepareRehearsal(tableArn, '222222222222', operator).cases);
+    expect(JSON.stringify(manifest)).not.toContain('TestClubTable');
+  });
+
+  it('rejects mismatched accounts, regions, targets, roles, evidence and validity windows', () => {
+    expect(() => prepareRehearsal(tableArn, '222222222222', operator, lab)).toThrow();
+    expect(() => prepareRehearsal(target.tableArn, account, operator, lab)).toThrow();
+    expect(() => prepareRehearsal(tableArn, account, 'AIDAEXAMPLE', lab)).toThrow();
+    const west = tableArn.replace('east-1', 'west-2');
+    expect(() => prepareRehearsal(west, account, operator, { ...lab,
+      clubTableArn: target.tableArn.replace('east-1', 'west-2'), table: { ...table, TableArn: west } })).toThrow();
+    for (const changes of [
+      { clubTableArn: tableArn }, { clubTableArn: target.tableArn.replace(account, '222222222222') },
+      { runId: 'aaaaaaaaaaaaaaaa' }, { expectedTableId: 'invalid' },
+      { table: { ...table, TableId: '22345678-abcd-4000-8000-123456789abc' } },
+      { table: { ...table, TableArn: target.tableArn } }, { table: { ...table, TableStatus: 'DELETING' } },
+      { tags: [] }, { tags: [...tags, ...tags] }, { tags: [{ Key: 'BMFreezeRun', Value: 'wrong' }] },
+      { expiresAt: 'invalid' }, { expiresAt: new Date(0).toISOString() },
+      { expiresAt: new Date(Date.now() + 172800000).toISOString() }
+    ]) {
+      expect(() => prepareRehearsal(tableArn, account, operator, { ...lab, ...changes })).toThrow();
+    }
+  });
+});
