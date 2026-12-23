@@ -201,7 +201,7 @@ class Table:
             require(all(j['BulkOperationStatus'] in ('CANCELLED', 'COMPLETED', 'COMPLETED_WITH_ERRORS', 'FAILED')
                         for j in page['BulkOperationsSummaryList']), 'outstanding regional job')
 
-    def finish_job(self):
+    def finish_job(self, *, drain_only=False):
         arn = self.state['job']
         for _ in range(120):
             self.binding()
@@ -212,10 +212,12 @@ class Table:
                     and job['TableDetails'][0]['TableName'] in (self.plan.name, self.plan.arn), 'job drift')
             status = job['BulkOperationStatus']
             if status in ('COMPLETED', 'COMPLETED_WITH_ERRORS', 'CANCELLED', 'FAILED'):
-                self.note('terminal', job=arn, status=status)
+                success = status == 'COMPLETED' and job.get('ProcessedItemCount') == 1 and job.get('FailedItemCount') == 0
+                self.note('terminal', job=arn, status=status, success=success)
                 self.save(job=None, jobs=self.state.get('jobs', []) + [arn])
-                require(status == 'COMPLETED' and job['ProcessedItemCount'] == 1 and job['FailedItemCount'] == 0,
-                        'bulk job failed')
+                # A terminal failure fails the exercise but cannot keep writing during teardown.
+                if not drain_only:
+                    require(success, 'bulk job failed')
                 return
             time.sleep(5)
         raise Stop('job still active')
@@ -224,7 +226,7 @@ class Table:
         if not self.plan.table_id:
             return
         if self.state.get('job'):
-            self.finish_job()
+            self.finish_job(drain_only=True)
         if self.state['pending'] != 'delete-table':
             self.check_role('controller')
             self.idle()
