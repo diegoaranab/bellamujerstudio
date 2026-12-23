@@ -9,6 +9,27 @@ from plan import ROLES, SESSION, Stop, compact, digest, require
 
 LIFECYCLE = {'Rules': [dict(ID='expire', Status='Enabled', Filter={'Prefix': ''},
                             Expiration={'Days': 1}, AbortIncompleteMultipartUpload={'DaysAfterInitiation': 1})]}
+START_READS = 13
+START_INTERVAL = 5
+
+
+def selector_issue(config, plan):
+    """The three equality tests are conjunctive. Preserve every field and duplicate."""
+    if config.get('TrailARN') != plan.trail:
+        return 'selector trail mismatch'
+    if config.get('EventSelectors', []) != []:
+        return 'unexpected basic selectors'
+    selectors = config.get('AdvancedEventSelectors')
+    if not isinstance(selectors, list) or len(selectors) != 1:
+        return 'advanced selector count mismatch'
+    actual = selectors[0]
+    expected, = plan.selectors
+    if not isinstance(actual, dict) or set(actual) != set(expected) or actual['Name'] != expected['Name']:
+        return 'advanced selector shape or name mismatch'
+    fields = actual['FieldSelectors']
+    if not isinstance(fields, list) or sorted(map(compact, fields)) != sorted(map(compact, expected['FieldSelectors'])):
+        return 'advanced selector field mismatch'
+    return None
 
 
 class Resources(Table):
@@ -81,13 +102,39 @@ class Resources(Table):
         require(not result.get('NextToken') and len(result['ResourceTagList']) == 1
                 and same_tags(result['ResourceTagList'][0]['TagsList'], p.tags), 'trail tags changed')
 
-    def check_logging(self):
+    def check_selectors(self, phase, attempt):
         self.check_trail()
-        trail = self.plan.trail
-        config = self.owner('cloudtrail', 'get_event_selectors', TrailName=trail)
-        status = self.owner('cloudtrail', 'get_trail_status', Name=trail)
-        require(config['AdvancedEventSelectors'] == self.plan.selectors and not config.get('EventSelectors')
-                and status['IsLogging'] and not status.get('LatestDeliveryError'), 'logging drift')
+        config = self.owner('cloudtrail', 'get_event_selectors', TrailName=self.plan.trail)
+        issue = selector_issue(config, self.plan)
+        if issue or phase != 'active':
+            self.note('logging-selectors', phase=phase, attempt=attempt, issue=issue,
+                      request=config['ResponseMetadata']['RequestId'],
+                      reordered=not issue and config['AdvancedEventSelectors'] != self.plan.selectors)
+        if issue:
+            raise Stop(issue)
+
+    def check_logging(self, *, starting=False):
+        phase = 'startup' if starting else 'active'
+        # Only an explicit false immediately after StartLogging can be transient.
+        # Check scope and ownership on each read. Never retry a mutation.
+        for attempt in range(1, (START_READS if starting else 1) + 1):
+            self.check_selectors(phase, attempt)
+            status = self.owner('cloudtrail', 'get_trail_status', Name=self.plan.trail)
+            enabled = status.get('IsLogging')
+            delivery_error = bool(status.get('LatestDeliveryError'))
+            if starting or enabled is not True or delivery_error:
+                self.note('logging-status', phase=phase, attempt=attempt,
+                          request=status['ResponseMetadata']['RequestId'],
+                          enabled=enabled if isinstance(enabled, bool) else None,
+                          deliveryError=delivery_error)
+            require(not delivery_error, 'CloudTrail delivery error')
+            require(isinstance(enabled, bool), 'invalid CloudTrail logging status')
+            if enabled:
+                return
+            require(starting, 'CloudTrail logging stopped')
+            if attempt < START_READS:
+                time.sleep(START_INTERVAL)
+        raise Stop('CloudTrail startup timeout')
 
     def create_logging(self):
         p = self.plan
@@ -107,9 +154,9 @@ class Resources(Table):
         self.save(trail=True, pending=None)
         self.check_trail()
         self.owner('cloudtrail', 'put_event_selectors', TrailName=p.trail, AdvancedEventSelectors=p.selectors)
-        self.check_trail()
+        self.check_selectors('before-start', 1)
         self.owner('cloudtrail', 'start_logging', Name=p.trail)
-        self.check_logging()
+        self.check_logging(starting=True)
 
     def objects(self, prefix):
         return [row['Key'] for page in self.pages('s3', 'list_objects_v2', Prefix=prefix, **self.bucket)
